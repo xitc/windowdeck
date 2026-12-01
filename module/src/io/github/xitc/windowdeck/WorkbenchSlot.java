@@ -21,9 +21,6 @@ final class WorkbenchSlot {
  Intent launchIntent;
  final Rect renderBounds=new Rect();
  final Rect baseRenderBounds=new Rect();
- int imeHeight;
- int imeConfigTask=-1;
- boolean imeOwned,imeBlocked;
  final LayoutResizeState layoutResize=new LayoutResizeState();
  int layoutRatioRejectedTask=-2;
  int layoutPolicyGeneration;

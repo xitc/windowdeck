@@ -39,7 +39,7 @@ final class WorkbenchBackController {
   boolean entranceInputBlocked();
   void finishAndRemoveTask();
   boolean handoffPresentation();
-  int imeBottom();
+  boolean imeVisible();
   boolean keepSurfaceOnBackground();
   int layoutMode();
   boolean layoutPreparationPending();
@@ -127,7 +127,7 @@ boolean backgroundWorkbench(String reason){
   catch(Throwable e){host.setBackgrounded(false);Log.w(TAG,"back_home_failed",e);return false;}
 }
  boolean embeddedImeVisible(){
-  if(host.imeBottom()>0)return true;
+  if(host.imeVisible())return true;
   // Embedded IME insets need not reach the container. Read the display's actual
   // IME visibility before the gesture, including an IME owned by a child task.
   try{Object im=host.systemService(Context.INPUT_METHOD_SERVICE);return (Integer)android.view.inputmethod.InputMethodManager.class.getMethod("getInputMethodWindowVisibleHeight").invoke(im)>0;}

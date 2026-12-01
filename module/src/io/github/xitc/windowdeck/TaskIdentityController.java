@@ -26,7 +26,6 @@ import java.util.concurrent.Executor;
 /** Owns identity state for the workbench. The activity is only the nested Host. */
 final class TaskIdentityController {
  interface Host {
-  boolean deferInternalImeTransition(Runnable action);
   ValueAnimator addAnimation();
   boolean backgrounded();
   boolean closing();
@@ -250,7 +249,7 @@ final class TaskIdentityController {
    directionPosted=true;handler.postDelayed(applyDirections,50);return;
   }
   boolean changed=false;
-  for(WorkbenchSlot s:session.slots)if(!s.released){updateDirectionEnvironment(s);int next=s.taskOrientation.axis();if(s.orientationAxis!=next){if(host.deferInternalImeTransition(this::applyTaskDirections))return;if(beginTaskRotation(s,next))return;s.orientationAxis=next;s.fittedPose=null;changed=true;}}
+  for(WorkbenchSlot s:session.slots)if(!s.released){updateDirectionEnvironment(s);int next=s.taskOrientation.axis();if(s.orientationAxis!=next){if(beginTaskRotation(s,next))return;s.orientationAxis=next;s.fittedPose=null;changed=true;}}
   if(changed)host.scheduleLayout();else host.scheduleLayoutEvidence("task_orientation");
  }
  boolean beginTaskRotation(WorkbenchSlot s,int axis){

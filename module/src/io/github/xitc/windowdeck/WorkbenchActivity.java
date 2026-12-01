@@ -44,7 +44,6 @@ public final class WorkbenchActivity extends Activity implements
  final SideSortController sideSort=new SideSortController(this);
  final CornerResizeController cornerResize=new CornerResizeController(this);
  final TaskSurfaceRenderer surfaces=new TaskSurfaceRenderer(this,session,handler,rom);
- final InternalImeController internalIme=new InternalImeController(this);
  final LayoutMotionController layout=new LayoutMotionController(this,session,handler,rom,pump);
  final PortraitPoseController portrait=new PortraitPoseController(this,session,handler,rom);
  final FullscreenController fullscreen=new FullscreenController(this,session,handler,rom);
@@ -85,10 +84,9 @@ public final class WorkbenchActivity extends Activity implements
    Log.i(TAG,"side_perspective_setting enabled="+enabled+" container="+getTaskId());
   });
  }
- int imeBottom;
  LinearLayout contentRoot;
  android.graphics.Insets contentSystemInsets=android.graphics.Insets.NONE;
- int windowImeBottom;
+ boolean windowImeVisible;
  WorkbenchBackdrop backdrop;
  boolean keepSurfaceOnBackground=TransitionPolicy.KEEP_SURFACE_DEFAULT;
  boolean detachLeashBeforeTransition=TransitionPolicy.DETACH_LEASH_DEFAULT;
@@ -218,11 +216,11 @@ public final class WorkbenchActivity extends Activity implements
   LinearLayout root=contentRoot=new LinearLayout(this);root.setOrientation(1);root.setBackgroundColor(0);setContentView(root);getWindow().setBackgroundDrawable(new ColorDrawable(Ui.CHROME));seamlessRotation();Ui.overlaySystemBars(this,false);
   root.setOnApplyWindowInsetsListener((v,insets)->{
    contentSystemInsets=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());
-   windowImeBottom=insets.getInsets(WindowInsets.Type.ime()).bottom;
-   applyImeInsets();
+   windowImeVisible=insets.isVisible(WindowInsets.Type.ime());
+   android.graphics.Insets sys=contentSystemInsets;
+   v.setPadding(sys.left,sys.top,sys.right,sys.bottom);
    return insets;
   });
-  root.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->applyImeInsets());
   layout.layoutMode=state==null?PaneLayout.LEFT_RIGHT:state.getInt("layoutMode",PaneLayout.LEFT_RIGHT);
   if(layout.layoutMode!=PaneLayout.TOP_BOTTOM)layout.layoutMode=PaneLayout.LEFT_RIGHT;
   surfaces.atomicRotate=SideWindowSettings.read(this,getIntent().getBooleanExtra(AtomicPresentation.EXTRA,AtomicPresentation.DEFAULT));
@@ -363,12 +361,11 @@ public final class WorkbenchActivity extends Activity implements
  @Override public void dump(String prefix,java.io.FileDescriptor fd,java.io.PrintWriter writer,String[] args){
   super.dump(prefix,fd,writer,args);
   writer.println(prefix+"WindowDeck IME: "+CanvasImeBridge.diagnostic());
-  writer.println(prefix+"WindowDeck internal IME: "+internalIme.diagnostic());
   writer.println(prefix+"WindowDeck switch: generation="+layout.switchGeneration+" primary="+session.primary+" animation="+(layout.animation!=null)+" settling="+layout.settlingInput+" arrival="+arrival.screenArrival+" recovering="+menu.recovering+" stopped="+stopped+" backgrounded="+backgrounded+" closing="+closing);
   for(WorkbenchSlot s:session.slots){
    writer.println(prefix+"  slot="+s.id+" task="+s.taskId+" embedded="+s.embedded+" released="+s.released+" primary="+(session.slots.indexOf(s)==session.primary));
    if(s.card!=null)writer.println(prefix+"    card layout="+s.card.getLeft()+","+s.card.getTop()+","+s.card.getWidth()+","+s.card.getHeight()+" translation="+s.card.getTranslationX()+","+s.card.getTranslationY()+" scale="+s.card.getScaleX()+","+s.card.getScaleY()+" alpha="+s.card.getAlpha()+" layoutRequested="+s.card.isLayoutRequested());
-   writer.println(prefix+"    motion="+(s.motionPose==null?"none":Arrays.toString(s.motionPose.box))+" fitted="+(s.fittedPose==null?"none":Arrays.toString(s.fittedPose.box))+" fittedTask="+s.fittedTask+" fittedLayer="+s.fittedLayer+" render="+s.renderBounds+" base="+s.baseRenderBounds+" ime_owned="+s.imeOwned+" ime_blocked="+s.imeBlocked);
+   writer.println(prefix+"    motion="+(s.motionPose==null?"none":Arrays.toString(s.motionPose.box))+" fitted="+(s.fittedPose==null?"none":Arrays.toString(s.fittedPose.box))+" fittedTask="+s.fittedTask+" fittedLayer="+s.fittedLayer+" render="+s.renderBounds+" base="+s.baseRenderBounds);
    try{
     if(s.surface!=null)writer.println(prefix+"    surface size="+s.surface.getWidth()+"x"+s.surface.getHeight()+" attached="+s.surface.isAttachedToWindow()+" layoutRequested="+s.surface.isLayoutRequested()+" leash="+LiveTaskContent.layerId((SurfaceControl)rom.taskLeash.get(s.surface))+" plate="+LiveTaskContent.layerId(((SurfaceView)s.surface).getSurfaceControl()));
    }catch(Throwable e){writer.println(prefix+"    surface unavailable="+e.getClass().getSimpleName());}
@@ -376,28 +373,15 @@ public final class WorkbenchActivity extends Activity implements
  }
  @Override protected void onPause(){
   // Home pauses the host before it stops. Block queued focus and Back work immediately.
-  resumed=false;internalIme.pause();back.cancelPendingBack();
+  resumed=false;back.cancelPendingBack();
   if(!session.slots.isEmpty())
    HandoffDiagnostics.timeline(HandoffDiagnostics.Event.HOST_PAUSE,"on_pause",session.slots.get(session.primary).taskId);
   cornerResize.paused=true;cornerResize.abort();cornerResize.detach();identity.immersiveForeground=false;handler.removeCallbacks(identity.immersivePoll);if(identity.systemRotationObserver!=null)identity.systemRotationObserver.close();menu.dismissPrimaryMenu();menu.cancelDrag();if(!closing&&!arrival.screenArrival&&!portrait.deferPortrait&&identity.taskRotationRun==null)layout.cancelAnimation();if(initialized&&!closing&&!arrival.screenArrival&&!portrait.deferPortrait&&identity.taskRotationRun==null)layout.layoutCards(false);super.onPause();}
- @Override protected void onResume(){super.onResume();resumed=true;cornerResize.paused=false;handler.post(refreshPerspective);menu.refreshMainWindowSize();if(identity.rotationTransactions!=null)identity.rotationTransactions.connect();CanvasImeBridge.start(this);identity.immersiveForeground=true;if(identity.systemRotationObserver==null)identity.systemRotationObserver=new SystemRotationObserver(this,handler,identity::queueTaskDirections);identity.systemRotationObserver.start();if(identity.orientationObserver==null){identity.orientationObserver=new TaskOrientationObserver(handler,identity::onTaskOrientationRequested);identity.orientationObserver.start();}foreground=true;stopped=false;backgrounded=false;internalIme.resume();if(initialized&&!closing)publisher.publishState(session.slots.size());handoff.noteGestureFront();if(backdrop!=null)backdrop.onResume();handler.post(release::restorePendingTasks);handler.post(hang::consumePickerLaunch);handler.post(hang::consumeHangAdd);handler.post(arrival::beginHangEntrance);handler.post(handoff::maybeAnimateAddedCard);handler.post(identity::queueTaskDirections);handler.post(identity.immersivePoll);handler.postDelayed(()->{if(!resumed||stopped||backgrounded||closing)return;for(WorkbenchSlot s:session.slots)surfaces.syncSurface(s);back.focusPrimary("resume");handoff.maybeAnimateAddedCard();},350);}
+ @Override protected void onResume(){super.onResume();resumed=true;cornerResize.paused=false;handler.post(refreshPerspective);menu.refreshMainWindowSize();if(identity.rotationTransactions!=null)identity.rotationTransactions.connect();CanvasImeBridge.start(this);identity.immersiveForeground=true;if(identity.systemRotationObserver==null)identity.systemRotationObserver=new SystemRotationObserver(this,handler,identity::queueTaskDirections);identity.systemRotationObserver.start();if(identity.orientationObserver==null){identity.orientationObserver=new TaskOrientationObserver(handler,identity::onTaskOrientationRequested);identity.orientationObserver.start();}foreground=true;stopped=false;backgrounded=false;if(initialized&&!closing)publisher.publishState(session.slots.size());handoff.noteGestureFront();if(backdrop!=null)backdrop.onResume();handler.post(release::restorePendingTasks);handler.post(hang::consumePickerLaunch);handler.post(hang::consumeHangAdd);handler.post(arrival::beginHangEntrance);handler.post(handoff::maybeAnimateAddedCard);handler.post(identity::queueTaskDirections);handler.post(identity.immersivePoll);handler.postDelayed(()->{if(!resumed||stopped||backgrounded||closing)return;for(WorkbenchSlot s:session.slots)surfaces.syncSurface(s);back.focusPrimary("resume");handoff.maybeAnimateAddedCard();},350);}
  @Override protected void onStop(){handoff.cancelHandoffPresentation();fullscreen.cancelFullscreenHandoff("host_stopped");CanvasImeBridge.stop(this);foreground=false;stopped=true;if(replacements.current()!=null)replacements.cancel(replacements.current(),"host_stopped");if(fullscreen.fullscreenRun!=null&&fullscreen.fullscreenRun.lifecycle.open())fullscreen.abortFullscreen(fullscreen.fullscreenRun,"host_stopped",true);if(identity.taskRotationRun!=null)identity.finishTaskRotation(identity.taskRotationRun,"host_stopped");if(arrival.screenArrival||handoff.handoffPresentation)layout.cancelAnimation();if(handoff.gestureHandoff&&handoff.entrance.pending()!=null)handoff.failHandoff(handoff.entrance.pending(),"host_stopped");for(WorkbenchSlot s:session.slots){s.drawEvidence.invalidate();surfaces.clearProjection(s);}super.onStop();}
  @Override protected void onNewIntent(Intent intent){super.onNewIntent(intent);setIntent(intent);handler.post(refreshPerspective);menu.refreshMainWindowSize();backgrounded=false;stopped=false;if(intent.hasExtra("windowdeck_add_task_id"))handler.post(()->handoff.addExistingTask(intent));Log.i(TAG,"workbench_resume container="+getTaskId()+" primary="+session.primary+" layout="+layout.layoutMode+" tasks="+layout.taskIds());handler.post(()->{for(WorkbenchSlot s:session.slots)surfaces.syncSurface(s);back.focusPrimary("entry");});}
- public void scheduleLayout(){cornerResize.abort();if(layoutPosted)return;layoutPosted=true;stage.post(()->{layoutPosted=false;if(!closing){menu.cancelDrag();surfaces.updateNaturalBounds();if(portrait.deferPortrait&&portrait.poseHeld){if(!portrait.poseSettling)portrait.expandPosePlate(portrait.poseSlot);}else if(arrival.screenArrival)arrival.rebaseArrivalLayout();else{if(identity.taskRotationRun==null||!identity.taskRotationRun.changingLayout||identity.taskRotationRun.started)layout.cancelAnimation();layout.layoutCards(false);}for(WorkbenchSlot s:session.slots)surfaces.resizeSurface(s);handoff.requestEntranceFrame();Log.i(TAG,"layout width="+stage.getWidth()+" height="+stage.getHeight()+" ime="+imeBottom+" count="+session.slots.size());layout.scheduleLayoutEvidence("layout");}});}
-public void applyImeInsets(){
-  if(contentRoot==null||contentRoot.getHeight()<=0||closing)return;
-  int[] location=new int[2];contentRoot.getLocationOnScreen(location);
-  int displayBottom=CanvasImeBridge.bottomInset(this,location[1],location[1]+contentRoot.getHeight());
-  int keyboard=ImeAvoidance.resolve(displayBottom,windowImeBottom);
-  android.graphics.Insets sys=contentSystemInsets;
-  boolean internal=internalIme.update(keyboard,location[1]+contentRoot.getHeight()-keyboard,displayBottom>=0);
-  int bottom=internal?sys.bottom:Math.max(sys.bottom,keyboard);
-  if(contentRoot.getPaddingLeft()!=sys.left||contentRoot.getPaddingTop()!=sys.top
-    ||contentRoot.getPaddingRight()!=sys.right||contentRoot.getPaddingBottom()!=bottom)
-   contentRoot.setPadding(sys.left,sys.top,sys.right,bottom);
-  if(imeBottom!=keyboard){imeBottom=keyboard;Log.i(TAG,"ime bottom="+keyboard+" source="+(displayBottom>=0?"display":"window"));}
- }
- @Override protected void onDestroy(){internalIme.pause();handoff.finishDiagnostics("host_destroyed");cornerResize.paused=true;cornerResize.abort();cornerResize.detach();fullscreen.cancelFullscreenHandoff("destroyed");layout.cancelLayoutPreparation("destroyed");handler.removeCallbacks(refreshPerspective);if(perspectiveObserver!=null){getContentResolver().unregisterContentObserver(perspectiveObserver);perspectiveObserver=null;}if(fullscreen.fullscreenRun!=null&&fullscreen.fullscreenRun.lifecycle.open())fullscreen.abortFullscreen(fullscreen.fullscreenRun,"destroyed",false);if(identity.rotationTransactions!=null)identity.rotationTransactions.close();CanvasImeBridge.stop(this);handler.removeCallbacks(identity.immersivePoll);if(identity.systemRotationObserver!=null){identity.systemRotationObserver.close();identity.systemRotationObserver=null;}handler.removeCallbacks(identity.applyDirections);identity.directionPosted=false;if(identity.orientationObserver!=null){identity.orientationObserver.close();identity.orientationObserver=null;}portrait.clearHeldPose();hang.clearHangSourceFrame();hang.dismissHang();menu.dismissPrimaryMenu();menu.unregisterControlBarLight();menu.detachCaption();cover.closeEntranceCover("destroy");pump.quit();if(addReceiverRegistered){unregisterReceiver(addReceiver);addReceiverRegistered=false;}if(launcherReceiverRegistered){unregisterReceiver(launcherReceiver);launcherReceiverRegistered=false;}if(backdrop!=null){backdrop.detach();backdrop=null;}getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(hostBack);if(!closing){if(!isChangingConfigurations())publisher.publishState(0);closing=true;release.releaseWindows();}super.onDestroy();}
+ public void scheduleLayout(){cornerResize.abort();if(layoutPosted)return;layoutPosted=true;stage.post(()->{layoutPosted=false;if(!closing){menu.cancelDrag();surfaces.updateNaturalBounds();if(portrait.deferPortrait&&portrait.poseHeld){if(!portrait.poseSettling)portrait.expandPosePlate(portrait.poseSlot);}else if(arrival.screenArrival)arrival.rebaseArrivalLayout();else{if(identity.taskRotationRun==null||!identity.taskRotationRun.changingLayout||identity.taskRotationRun.started)layout.cancelAnimation();layout.layoutCards(false);}for(WorkbenchSlot s:session.slots)surfaces.resizeSurface(s);handoff.requestEntranceFrame();Log.i(TAG,"layout width="+stage.getWidth()+" height="+stage.getHeight()+" imeVisible="+imeVisible()+" count="+session.slots.size());layout.scheduleLayoutEvidence("layout");}});}
+ @Override protected void onDestroy(){handoff.finishDiagnostics("host_destroyed");cornerResize.paused=true;cornerResize.abort();cornerResize.detach();fullscreen.cancelFullscreenHandoff("destroyed");layout.cancelLayoutPreparation("destroyed");handler.removeCallbacks(refreshPerspective);if(perspectiveObserver!=null){getContentResolver().unregisterContentObserver(perspectiveObserver);perspectiveObserver=null;}if(fullscreen.fullscreenRun!=null&&fullscreen.fullscreenRun.lifecycle.open())fullscreen.abortFullscreen(fullscreen.fullscreenRun,"destroyed",false);if(identity.rotationTransactions!=null)identity.rotationTransactions.close();CanvasImeBridge.stop(this);handler.removeCallbacks(identity.immersivePoll);if(identity.systemRotationObserver!=null){identity.systemRotationObserver.close();identity.systemRotationObserver=null;}handler.removeCallbacks(identity.applyDirections);identity.directionPosted=false;if(identity.orientationObserver!=null){identity.orientationObserver.close();identity.orientationObserver=null;}portrait.clearHeldPose();hang.clearHangSourceFrame();hang.dismissHang();menu.dismissPrimaryMenu();menu.unregisterControlBarLight();menu.detachCaption();cover.closeEntranceCover("destroy");pump.quit();if(addReceiverRegistered){unregisterReceiver(addReceiver);addReceiverRegistered=false;}if(launcherReceiverRegistered){unregisterReceiver(launcherReceiver);launcherReceiverRegistered=false;}if(backdrop!=null){backdrop.detach();backdrop=null;}getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(hostBack);if(!closing){if(!isChangingConfigurations())publisher.publishState(0);closing=true;release.releaseWindows();}super.onDestroy();}
  @Override protected void onSaveInstanceState(Bundle b){String[] components=new String[session.slots.size()];int[] sourceTaskIds=new int[session.slots.size()],sourceUserIds=new int[session.slots.size()];for(int i=0;i<session.slots.size();i++){WorkbenchSlot s=session.slots.get(i);components[i]=MainActivity.componentWithUser(s.component,s.sourceUserId);sourceTaskIds[i]=s.sourceTaskId>=0?(s.taskId>=0?s.taskId:s.sourceTaskId):-1;sourceUserIds[i]=s.sourceUserId;}b.putStringArray("components",components);b.putIntArray("sourceTaskIds",sourceTaskIds);b.putIntArray("sourceUserIds",sourceUserIds);b.putInt("primary",session.primary);b.putInt("layoutMode",layout.layoutMode);for(WorkbenchSlot s:session.slots)if(s.pinned)b.putString("pinned",MainActivity.componentWithUser(s.component,s.sourceUserId));super.onSaveInstanceState(b);}
  @Override public void onConfigurationChanged(Configuration c){super.onConfigurationChanged(c);Log.i(TAG,"configuration orientation="+c.orientation+" tasks="+layout.taskIds()+" defer="+portrait.deferPortrait+" pose="+portrait.poseHeld);if(portrait.poseHeld)portrait.logHeldLayer("defer_rotation_config");if(backdrop!=null)backdrop.onConfigurationChanged();if(stage!=null)scheduleLayout();}
  @Override public void finish(){if(retainInsteadOfFinish("finish"))return;super.finish();}
@@ -589,16 +573,15 @@ private void seamlessRotation(){
  public boolean backReady(){return !cornerResize.active()&&back.backReady();}
  public void chooseApp(WorkbenchSlot replacing){sideSort.dismissMenu();hang.chooseApp(replacing);}
  public void closeWorkbench(){back.closeWorkbench();}
- public void exitToFullscreen(){if(!internalIme.deferFullscreen(fullscreen::exitToFullscreen))fullscreen.exitToFullscreen();}
+ public void exitToFullscreen(){fullscreen.exitToFullscreen();}
  public void hangForReplace(){hang.hangForReplace();}
  public int layoutMode(){return layout.layoutMode;}
  public LayoutSwitchVisuals layoutSwitchVisuals(){return layout.layoutSwitchVisuals;}
  public int mainWindowPercent(){return layout.mainWindowPercent;}
  public ControlDots more(){return more;}
- public void promote(int index){sideSort.dismissMenu();WorkbenchSlot target=index>=0&&index<session.slots.size()?session.slots.get(index):null;Runnable action=()->{int current=session.slots.indexOf(target);if(current>=0)layout.promote(current);};if(!internalIme.deferTransition(action))action.run();}
+ public void promote(int index){sideSort.dismissMenu();if(index>=0&&index<session.slots.size())layout.promote(index);}
  public void setMainWindowPercent(int value){layout.mainWindowPercent=value;}
  public TaskIdentityController.RotationRun taskRotationRun(){return identity.taskRotationRun;}
- public void toggleImeFloating(){CanvasImeBridge.toggleFloating(this);}
  public boolean sideOnRight(){return surfaces.sideRight;}
  public void toggleSidePosition(){
   if(closing||stopped||backgrounded||!initialized||perspectiveBusy()||layout.layoutMode!=PaneLayout.LEFT_RIGHT){
@@ -609,7 +592,7 @@ private void seamlessRotation(){
   }
   refreshPerspective();
  }
- public void toggleLayout(){sideSort.dismissMenu();if(!internalIme.deferTransition(layout::toggleLayout))layout.toggleLayout();}
+ public void toggleLayout(){sideSort.dismissMenu();layout.toggleLayout();}
  public Window window(){return getWindow();}
  public void abandonEntrance(WorkbenchSlot slot){handoff.abandonEntrance(slot);}
  public void abortFullscreen(FullscreenController.FullscreenRun run,String reason,boolean finishHost){fullscreen.abortFullscreen(run,reason,finishHost);}
@@ -666,16 +649,14 @@ private void seamlessRotation(){
  public void dismissPrimaryMenu(){menu.dismissPrimaryMenu();}
  public void releaseWindows(){release.releaseWindows();}
  public void setClosing(boolean value){closing=value;}
- public void stopIme(){internalIme.pause();CanvasImeBridge.stop(this);}
- public void releaseInternalIme(WorkbenchSlot s,boolean embedded){internalIme.release(s,embedded);}
- public boolean deferInternalImeTransition(Runnable action){return internalIme.deferTransition(action);}
+ public void stopIme(){CanvasImeBridge.stop(this);}
  public void clearProjection(WorkbenchSlot s){surfaces.clearProjection(s);}
  public boolean detachLeashBeforeTransition(){return detachLeashBeforeTransition;}
  public Runnable recoveryFinish(){return menu.recoveryFinish;}
  public void setRecoveryFinish(Runnable value){menu.recoveryFinish=value;}
  public String taskIds(){return layout.taskIds();}
  public void dismissHang(){hang.dismissHang();}
- public int imeBottom(){return imeBottom;}
+ public boolean imeVisible(){return CanvasImeBridge.visible(this,windowImeVisible);}
  public boolean keepSurfaceOnBackground(){return keepSurfaceOnBackground;}
  public int modalWindows(){return menu.modalWindows;}
  public PopupWindow primaryPopup(){return menu.primaryPopup;}

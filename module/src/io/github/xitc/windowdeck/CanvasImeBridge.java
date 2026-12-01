@@ -97,7 +97,9 @@ final class CanvasImeBridge {
     private static Method setMatrix;
     private static final Handler main = new Handler(Looper.getMainLooper());
     private static Activity host;
-    private static boolean floating, transformed;
+    private static boolean transformed;
+    private static ImeDragHandle handle;
+    private static float anchorX = 1f, anchorY = 1f;
     private static final Rect frame = new Rect(), display = new Rect();
     private static boolean frameKnown, frameVisible;
     private static volatile int session;
@@ -109,21 +111,11 @@ final class CanvasImeBridge {
         if (host != activity) { stop(); host = activity; }
     }
 
-    static boolean floating() { return floating; }
+    static boolean visible(Activity activity, boolean windowVisible) {
+        return host == activity && frameKnown ? frameVisible && !Boolean.FALSE.equals(wantVisible) : windowVisible;
+    }
 
     static void refresh(Activity activity) { if (host == activity) updateSurface(); }
-
-    static int bottomInset(Activity activity, int hostTop, int hostBottom) {
-        if (host != activity || !frameKnown) return -1;
-        return ImeAvoidance.bottom(frameVisible && !Boolean.FALSE.equals(wantVisible),
-                frame.left, frame.top, frame.right, frame.bottom,
-                display.left, display.top, display.right, display.bottom, hostTop, hostBottom);
-    }
-
-    private static void updateHostInsets() {
-        if (host instanceof WorkbenchActivity && WorkbenchActivity.foreground)
-            ((WorkbenchActivity) host).applyImeInsets();
-    }
 
     private static boolean rotateWithPrimary() {
         return host instanceof WorkbenchActivity && ((WorkbenchActivity) host).rotatePrimaryIme();
@@ -133,38 +125,21 @@ final class CanvasImeBridge {
         if (host == activity) stop();
     }
 
-    static void toggleFloating(Activity activity) {
-        start(activity);
-        floating = !floating;
-        updateSurface();
-        String message = "canvas_ime_float_enabled=" + floating + " " + diagnostic();
-        Log.i(TAG, message);
-        de.robv.android.xposed.XposedBridge.log("WindowDeck " + message);
-        android.widget.Toast.makeText(activity, floating ? "悬浮键盘实验已开：" + statusLabel() : "悬浮键盘实验已关", android.widget.Toast.LENGTH_LONG).show();
-    }
-
     static String diagnostic() {
-        return "version=" + Version.NAME + " enabled=" + floating + " foreground=" + WorkbenchActivity.foreground
+        return "version=" + Version.NAME + " anchor=" + anchorX + "," + anchorY + " foreground=" + WorkbenchActivity.foreground
                 + " host=" + (host != null) + " rotatePrimary=" + rotateWithPrimary() + " requested=" + wantVisible + " transformed=" + transformed
                 + " leashValid=" + (imeLeash != null && imeLeash.isValid()) + " position=" + leashX + "," + leashY
                 + " frame=" + frame + " display=" + display + " frameKnown=" + frameKnown + " frameVisible=" + frameVisible + " frameUpdates=" + frameUpdates
                 + " controlUpdates=" + controlUpdates + " result=" + lastResult + " failure=" + failure;
     }
 
-    private static String statusLabel() {
-        if (transformed) return "已提交缩放";
-        if (imeLeash == null || !imeLeash.isValid()) return "等待键盘控制权";
-        if (!Boolean.TRUE.equals(wantVisible)) return "等待键盘显示";
-        if (frame.isEmpty() || display.isEmpty()) return "等待键盘尺寸";
-        return "尚未缩放，请保留现场";
-    }
-
     /** Restore only our matrix/position, without changing the next app's IME visibility. */
     static void stop() {
         session++;
+        hideHandle();
         restoreTransform();
         imeLeash = null; wantVisible = null; host = null;
-        frame.setEmpty(); display.setEmpty(); floating = false;
+        frame.setEmpty(); display.setEmpty();
         frameKnown = false; frameVisible = false;
         lastResult = "stopped";
     }
@@ -195,7 +170,6 @@ final class CanvasImeBridge {
     }
 
     private static void updateSurface() {
-        updateHostInsets();
         if (!WorkbenchActivity.foreground || host == null || wantVisible == null) return;
         applySurface(wantVisible.booleanValue());
     }
@@ -364,7 +338,6 @@ final class CanvasImeBridge {
 
     /** What {@code y0.D()} plus y0's leash pass would have done, minus the slide animation. */
     private static void apply(boolean visible) {
-        updateHostInsets();
         try {
             if (pushVisibleTypes == null) bindWindowManager();
             if (pushVisibleTypes != null) {
@@ -380,16 +353,21 @@ final class CanvasImeBridge {
     private static void applySurface(boolean visible) {
         SurfaceControl leash = imeLeash;
         if (leash == null) {
+            hideHandle();
             lastResult = "pending_control";
             Log.i(TAG, "canvas_ime_push visible=" + visible + " leash=pending");
             return;
         }
         try {
-            if (!leash.isValid()) { lastResult = "invalid_leash"; imeLeash = null; return; }
-            ImeFloatGeometry pose = visible && floating && host != null ? ImeFloatGeometry.fit(
-                    frame.left, frame.top, frame.right, frame.bottom,
-                    display.left, display.top, display.right, display.bottom,
-                    leashX, leashY, Ui.dp(host, 24), rotateWithPrimary()) : null;
+            if (!leash.isValid()) { hideHandle(); lastResult = "invalid_leash"; imeLeash = null; return; }
+            ImeFloatGeometry pose = null;
+            if (visible && host != null && !frame.isEmpty()) {
+                android.graphics.Insets safe = ((WorkbenchActivity) host).contentSystemInsets;
+                pose = ImeFloatGeometry.place(frame.left, frame.top, frame.right, frame.bottom,
+                        display.left, display.top, display.right, display.bottom, leashX, leashY,
+                        Ui.dp(host, 24), rotateWithPrimary(), safe.left, safe.top + Ui.dp(host, 36),
+                        safe.right, safe.bottom, anchorX, anchorY);
+            }
             try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) {
             if (pose != null) matrix(t, leash, pose.a, pose.b, pose.c, pose.d);
             else if (transformed) matrix(t, leash, 1f);
@@ -400,14 +378,31 @@ final class CanvasImeBridge {
             visibility().invoke(t, leash, Boolean.valueOf(visible));
             t.apply();
             transformed = pose != null;
-            lastResult = pose != null ? "float_submitted" : floating && visible ? "geometry_rejected" : "normal";
-            if (pose != null) Log.i(TAG, "canvas_ime_float_applied scale=" + pose.scale + " rotated=" + pose.rotated + " position=" + pose.x + "," + pose.y + " frame=" + frame + " display=" + display);
+            lastResult = pose != null ? "float_submitted" : visible ? "geometry_rejected" : "normal";
+            if (pose != null && handle == null) Log.i(TAG, "canvas_ime_float_applied scale=" + pose.scale + " rotated=" + pose.rotated + " position=" + pose.x + "," + pose.y + " frame=" + frame + " display=" + display);
             }
-            Log.i(TAG, "canvas_ime_push visible=" + visible + " leash=applied");
+            if (pose == null || !frameVisible) hideHandle();
+            else {
+                if (handle == null) handle = new ImeDragHandle(host);
+                handle.place(pose);
+            }
         } catch (Throwable e) {
+            hideHandle();
             failure = "surface:" + e.getClass().getSimpleName(); lastResult = "surface_failed";
             Log.w(TAG, "canvas_ime_leash_apply_failed", e);
         }
+    }
+
+    static void drag(ImeDragHandle source, ImeFloatGeometry pose, float dx, float dy) {
+        if (source != handle || !WorkbenchActivity.foreground || !Boolean.TRUE.equals(wantVisible)) return;
+        anchorX = Math.max(0f, Math.min(1f, anchorX + (pose.travelX > 0 ? dx / pose.travelX : 0)));
+        anchorY = Math.max(0f, Math.min(1f, anchorY + (pose.travelY > 0 ? dy / pose.travelY : 0)));
+        applySurface(true);
+    }
+
+    private static void hideHandle() {
+        if (handle != null) handle.detach();
+        handle = null;
     }
 
     private static Method visibility() throws Exception {

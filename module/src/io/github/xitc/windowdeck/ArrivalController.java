@@ -159,6 +159,11 @@ final class ArrivalController {
    LauncherPickerOrigin.image(fresh.pickerIconOrigin):null;
   Rect icon=iconImage==null?null:pickerIcon(fresh);
   int freshIndex=session.slots.indexOf(fresh);
+  if(icon!=null&&pickerPath==null&&freshIndex>=0){
+   int[] end=target[freshIndex];
+   int[] source=ArrivalMotion.desktopIconBox(icon.left,icon.top,icon.width(),icon.height());
+   pickerPath=LauncherOpenChannels.path(fresh.pickerIconOrigin,source,new float[]{loc[0]+end[0],loc[1]+end[1],end[2],end[3]});
+  }
   boolean pickerSlide=fresh.pickerReplacement&&freshIndex==session.primary&&icon==null;
   boolean sideAdd=SideEntranceMotion.applies(freshIndex,session.primary,session.slots.size(),hungMain,originalPlus);
   int mode=host.effectiveMode(),railExtent=sideAdd?host.allocation()[session.primary][mode==PaneLayout.TOP_BOTTOM?1:0]:0;
@@ -179,7 +184,7 @@ final class ArrivalController {
    else from[i]=new int[]{target[i][0],target[i][1],target[i][2],target[i][3]};
    boolean mainRadius=shelf>=0?i==shelf:i==session.primary;
    s.motionFromRadius=s==fresh&&!inPlaceReplacement?(sideAdd?Ui.dp(host.context(),Ui.SIDE_RADIUS):0f):Ui.dp(host.context(),mainRadius?Ui.MAIN_RADIUS:Ui.SIDE_RADIUS);
-   if(s==fresh&&icon!=null)s.motionFromRadius=Math.min(icon.width(),icon.height())*.24f;
+   if(s==fresh&&icon!=null)s.motionFromRadius=fresh.pickerIconOrigin.getFloat("openRadius");
    int[] r=target[i];targets[i]=host.rolePose(s,new float[]{r[0],r[1],r[2],r[3]},i!=session.primary);
    boolean translate=s==fresh&&(sideAdd||pickerSlide);
    CardMotion.Pose shape=translate?targets[i]:hungMain&&s!=fresh?host.hangReturnPose(s):null;
@@ -232,11 +237,10 @@ final class ArrivalController {
  }
  private void placePickerIcon(CardMotion.Pose pose,float alpha){
   arrivalSlot.card.setAlpha(alpha);
-  if(alpha>=1f){clearPickerIconCover();return;}
+  if(alpha>=1f&&pickerPath==null){clearPickerIconCover();return;}
   float[] box=pose.box;
   if(pickerPath!=null&&pickerPath.available()){
-   float[] icon=pickerPath.iconBounds(box);
-   pickerIconCover.place(icon[0],icon[1],icon[2],icon[3]);
+   pickerIconCover.placePreview(box,pose.radius,0f,null);
   }else{
    int[] icon=ArrivalMotion.desktopIconBox(box[0],box[1],box[2],box[3]);
    pickerIconCover.place(icon[0],icon[1],icon[2],icon[3]);
@@ -366,10 +370,11 @@ final class ArrivalController {
     float reveal=0f;
     if(spring){
      source=desktopStart[0];
-     reveal=EntranceMotion.backdropFraction(elapsed/MotionSpec.CROSS_FADE_MS);
-     CardMotion.Pose shape=CardMotion.between(source,to[i],reveal);
      ArrivalMotion.DesktopFrame sample=desktop.follow(elapsed);
-     pose=ArrivalMotion.atBox(shape,sample.box(screenOrigin[0],screenOrigin[1]),shape.radius);
+     float[] box=sample.box(screenOrigin[0],screenOrigin[1]);
+     reveal=desktop.windowAlpha(box);
+     CardMotion.Pose shape=CardMotion.between(source,to[i],reveal);
+     pose=ArrivalMotion.atBox(shape,box,desktop.radius(desktop.lastPreludeTime()+elapsed,to[i].radius));
      if(Log.isLoggable("WindowDeckMotion",Log.DEBUG))
       Log.d("WindowDeckMotion","picker_host elapsed_ms="+elapsed+" center_size="+Arrays.toString(sample.value)
        +" velocity_px_ms="+Arrays.toString(sample.velocity));
@@ -421,7 +426,7 @@ final class ArrivalController {
     Log.i(TAG,"picker_icon_motion_continued center_size="+Arrays.toString(frame.value)+" velocity_px_ms="+Arrays.toString(frame.velocity));
    }
    expected.start();
-   String curve=desktopStart[0]!=null?"launcher_k7a_spring":scene==MotionSpec.Scene.PICKER_SLIDE?"picker_slide_side_spring":scene==MotionSpec.Scene.SIDE_ADD?"vivo_side_critical":
+   String curve=desktopStart[0]!=null?"launcher_open_channels":scene==MotionSpec.Scene.PICKER_SLIDE?"picker_slide_side_spring":scene==MotionSpec.Scene.SIDE_ADD?"vivo_side_critical":
     scene==MotionSpec.Scene.MULTI_WINDOW?"coui_geometry":"c17_rapid_path";
    Log.i(TAG,"arrive_animation_start token="+token+" slots="+current.size()+" scene="+scene+" duration_ms="+playbackDuration[0]+" side_travel_ms="+(scene==MotionSpec.Scene.SIDE_ADD?SideEntranceMotion.travelMs(arrivalMode):0)+" curve="+curve);
   }};
@@ -457,9 +462,9 @@ final class ArrivalController {
  private CardMotion.Pose poseDesktopPrelude(ArrivalMotion.DesktopPath path,int[] origin,
    WorkbenchSlot slot,CardMotion.Pose source,CardMotion.Pose target){
   float[] box=path.latest().box(origin[0],origin[1]);
-  CardMotion.Pose pose=ArrivalMotion.atBox(source,box,target.radius);
+  CardMotion.Pose pose=ArrivalMotion.atBox(source,box,path.radius(path.lastPreludeTime(),target.radius));
   host.poseCard(slot,pose,target);
-  if(pickerIconCover!=null)placePickerIcon(pose,0f);
+  if(pickerIconCover!=null)placePickerIcon(pose,path.windowAlpha(box));
   return pose;
  }
  void checkArrivalDeadline(){

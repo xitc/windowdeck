@@ -13,7 +13,7 @@ final class ArrivalMotion {
   int edge=axis==1?stageHeight:stageWidth;
   int size=target[axis+2];
   int[] from=target.clone();
-  // Keep most of the first live frame inside the stage while it enters from the outer edge.
+  // Existing non-icon picker fallback. Launcher-owned opens use their own source.
   from[axis]=edge-size+Math.max(1,size/4);
   return from;
  }
@@ -43,66 +43,94 @@ final class ArrivalMotion {
    return new float[]{value[0]-value[2]/2-x,value[1]-value[3]/2-y,value[2],value[3]};
   }
  }
+ static boolean validChannels(float[] pairs){
+  if(pairs==null||pairs.length!=14)return false;
+  for(float value:pairs)if(!Float.isFinite(value)||value<=0)return false;
+  return true;
+ }
+ /** Position and velocity of one Launcher b8a spring, in nominal milliseconds. */
+ static final class OpenSpring {
+  private final double omega,damping;
+  OpenSpring(float stiffness,float damping){omega=Math.sqrt(stiffness)/1000d;this.damping=damping;}
+  void evaluate(double t,double offset,double speed,float[] values,float[] velocities,int i){
+   double a=omega*damping,x,v;
+   if(damping>1){
+    double d=omega*Math.sqrt(damping*damping-1);
+    double slow=-a+d,fast=-a-d;
+    double w=(speed-fast*offset)/(slow-fast);
+    double first=w*Math.exp(slow*t),second=(offset-w)*Math.exp(fast*t);
+    x=first+second;v=slow*first+fast*second;
+   }else{
+    double decay=Math.exp(-a*t),b=speed+a*offset;
+    if(damping==1){
+     x=decay*(offset+b*t);v=decay*b-a*x;
+    }else{
+     double d=omega*Math.sqrt(1-damping*damping),cos=Math.cos(d*t),sin=Math.sin(d*t);
+     x=decay*(offset*cos+b*sin/d);v=decay*(b*cos-offset*d*sin)-a*x;
+    }
+   }
+   values[i]=(float)x;velocities[i]=(float)v;
+  }
+ }
  static final class DesktopPath {
-  // Launcher 17.5.5 k7a, speed index 1. Solve the overdamped spring in nominal ms.
-  private static final double OMEGA=Math.sqrt(420d)/1000d;
-  private static final double DAMPING=1.12d;
-  private static final double SLOW=-OMEGA*(DAMPING-Math.sqrt(DAMPING*DAMPING-1d));
-  private static final double FAST=-OMEGA*(DAMPING+Math.sqrt(DAMPING*DAMPING-1d));
   private final long started;
-  private final float timeScale;
-  private final float iconSize;
-  private final double[] slowWeight=new double[4],fastWeight=new double[4];
-  private float[] destination;
+  private final float timeScale,iconSize,anchor,sourceRadius,alphaStart,alphaEnd;
+  private final OpenSpring[] springs=new OpenSpring[5];
+  private final float[] initial=new float[4],speed=new float[4],destination=new float[4];
   private DesktopFrame latest;
-  private boolean abandoned;
-  DesktopPath(int[] icon,float[] target,long now,float scale){
+  private float lastPreludeTime;
+  private final float[] radiusOffset=new float[1],radiusVelocity=new float[1];
+  private boolean abandoned,widthDriven;
+  DesktopPath(int[] icon,float[] target,long now,float scale,float[] pairs,float anchor,float radius,float[] alpha){
    float x=(icon[0]+icon[2])*.5f,y=(icon[1]+icon[3])*.5f,size=icon[2]-icon[0];
-   started=now;timeScale=scale>0f?scale:1f;
-   iconSize=size;
-   latest=new DesktopFrame(new float[]{x,y,size,size},new float[4]);
-   retarget(target,0,0);
+   started=now;timeScale=scale>0f?scale:1f;iconSize=size;
+   this.anchor=anchor;sourceRadius=radius;alphaStart=alpha[0];alphaEnd=alpha[1];
+   for(int i=0;i<springs.length;i++)springs[i]=new OpenSpring(pairs[2*i],pairs[2*i+1]);
+   latest=new DesktopFrame(new float[]{x,y,size,size},new float[4]);retarget(target,0,0);
   }
   float elapsed(long now){return Math.max(0,now-started)/timeScale;}
-  DesktopFrame prelude(long now){
-   return latest=follow(elapsed(now));
-  }
+  DesktopFrame prelude(long now){lastPreludeTime=elapsed(now);return latest=follow(lastPreludeTime);}
+  float lastPreludeTime(){return lastPreludeTime;}
   DesktopFrame latest(){return latest;}
   void abandon(){abandoned=true;}
   boolean available(){return !abandoned;}
   float timeScale(){return timeScale;}
-  float[] iconBounds(float[] box){
-   float available=Math.min(box[2],box[3]);
-   float growth=Math.max(0f,available-iconSize),limit=iconSize*.75f;
-   float size=Math.min(available,iconSize-limit*(float)Math.expm1(-growth/limit));
-   float left=box[0]+(box[2]-size)/2,top=box[1]+(box[3]-size)/2;
-   return new float[]{left,top,left+size,top+size};
+  float windowAlpha(float[] box){
+   float size=box[widthDriven?2:3],travel=destination[2]-iconSize;
+   if(travel==0)return 1f;
+   return Math.max(0f,Math.min(1f,((size-iconSize)/travel-alphaStart)/(alphaEnd-alphaStart)));
+  }
+  float radius(float time,float end){
+   springs[4].evaluate(time,sourceRadius-end,0,radiusOffset,radiusVelocity,0);
+   return Math.max(0,end+radiusOffset[0]);
   }
   void retarget(float[] box,float x,float y){
-   destination=new float[]{box[0]+box[2]/2+x,box[1]+box[3]/2+y,box[2],box[3]/box[2]};
-   float[] value=latest.value,velocity=latest.velocity;
-   float aspect=value[3]/value[2];
-   for(int i=0;i<4;i++){
-    double offset=(i==3?aspect:value[i])-destination[i];
-    double speed=(i==3?(velocity[3]-aspect*velocity[2])/value[2]:velocity[i])*timeScale;
-    slowWeight[i]=(speed-FAST*offset)/(SLOW-FAST);
-    fastWeight[i]=offset-slowWeight[i];
-   }
+   float[] v=latest.value,d=latest.velocity;
+   widthDriven=box[3]>=box[2];
+   int main=widthDriven?2:3;
+   float aspect=v[3]/v[2];
+   destination[0]=box[0]+box[2]/2+x;destination[1]=box[1]+anchor*box[3]+y;
+   destination[2]=box[main];destination[3]=box[3]/box[2];
+   initial[0]=v[0];initial[1]=v[1]+(anchor-.5f)*v[3];initial[2]=v[main];initial[3]=aspect;
+   speed[0]=d[0];speed[1]=d[1]+(anchor-.5f)*d[3];speed[2]=d[main];
+   speed[3]=(d[3]-aspect*d[2])/v[2];
   }
   DesktopFrame follow(float elapsed){
-   double slow=Math.exp(SLOW*elapsed),fast=Math.exp(FAST*elapsed);
-   float[] value=new float[4],velocity=new float[4];
+   float[] v=new float[4],d=new float[4];
    for(int i=0;i<4;i++){
-    double a=slowWeight[i]*slow,b=fastWeight[i]*fast;
-    value[i]=(float)(destination[i]+a+b);
-    velocity[i]=(float)((SLOW*a+FAST*b)/timeScale);
+    springs[i].evaluate(elapsed,initial[i]-destination[i],speed[i]*timeScale,v,d,i);
+    v[i]+=destination[i];d[i]/=timeScale;
    }
-   velocity[3]=velocity[2]*value[3]+value[2]*velocity[3];
-   value[3]*=value[2];
-   return new DesktopFrame(value,velocity);
+   float size=v[2],ratio=v[3],sizeSpeed=d[2],ratioSpeed=d[3];
+   if(widthDriven){v[3]=size*ratio;d[3]=sizeSpeed*ratio+size*ratioSpeed;}
+   else{v[2]=size/ratio;v[3]=size;d[2]=(sizeSpeed-v[2]*ratioSpeed)/ratio;d[3]=sizeSpeed;}
+   v[1]+=(.5f-anchor)*v[3];d[1]+=(.5f-anchor)*d[3];
+   return new DesktopFrame(v,d);
   }
   long settleMillis(){
-   float[] target={destination[0],destination[1],destination[2],destination[2]*destination[3]};
+   float width=widthDriven?destination[2]:destination[2]/destination[3];
+   float height=widthDriven?width*destination[3]:destination[2];
+   float[] target={destination[0],destination[1]+(.5f-anchor)*height,width,height};
    for(long time=0;time<800;time+=8){
     DesktopFrame frame=follow(time);
     boolean settled=true;

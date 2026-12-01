@@ -30,6 +30,11 @@ final class LauncherPickerOrigin {
  private static final String VIEW_ORIGIN="windowdeck_picker_icon_origin";
  private static final long MAX_AGE_MS=1500;
 
+ private interface OriginReader {
+  Bundle read(View view,Intent intent,boolean prestart) throws ReflectiveOperationException;
+ }
+ private static OriginReader reader;
+
  static void install(ClassLoader loader){
   try{
    Class<?> launcher=loader.loadClass("com.android.launcher3.Launcher");
@@ -52,32 +57,30 @@ final class LauncherPickerOrigin {
      ||bounds.getReturnType()!=void.class||!Modifier.isStatic(bounds.getModifiers())||preStart.getReturnType()!=void.class)
     throw new NoSuchMethodException("picker icon origin contract");
    fromDown.setAccessible(true);
-   XposedBridge.hookMethod(preStart,new XC_MethodHook(){
-    @Override protected void beforeHookedMethod(MethodHookParam p) throws ReflectiveOperationException {
-     if(Looper.myLooper()!=Looper.getMainLooper())return;
-     Intent intent=(Intent)p.args[0];View view=(View)p.args[2];
-     if(view==null)return;
-     XposedHelpers.removeAdditionalInstanceField(view,VIEW_ORIGIN);
-     if(!LauncherExistingAppHook.launcherIcon(intent)||!view.isAttachedToWindow())return;
+   Method currentLauncher=loader.loadClass("com.android.launcher3.stack.utils.CommonUtils").getMethod("getLauncher");
+   Method itemComponent=user.getDeclaringClass().getMethod("getTargetComponent");
+   reader=(view,intent,prestart)->{
+     if(!LauncherExistingAppHook.launcherIcon(intent)||!view.isAttachedToWindow())return null;
      Object item=view.getTag();
-     if(!user.getDeclaringClass().isInstance(item)||!Process.myUserHandle().equals(user.get(item)))return;
+     if(!user.getDeclaringClass().isInstance(item)||!Process.myUserHandle().equals(user.get(item)))return null;
+     if(!prestart&&!intent.getComponent().equals(itemComponent.invoke(item)))return null;
      Bundle selection=LiveWorkbenchState.launch(intent.getComponent().getPackageName(),Process.myUid()/100000);
-     if(selection==null||!selection.getBoolean("replacing")||Boolean.TRUE.equals(processing.invoke(null)))return;
-     Object owner=getLauncher.invoke(p.thisObject);
-     if(owner==null)return;
+     if(selection==null||!selection.getBoolean("replacing")||Boolean.TRUE.equals(processing.invoke(null)))return null;
+     Object owner=currentLauncher.invoke(null);
+     if(owner==null)return null;
      View layer=(View)dragLayer.invoke(owner);
      Display display=view.getDisplay();
      if(display==null||layer==null||!layer.isAttachedToWindow()||layer.getDisplay()==null
        ||layer.getDisplay().getDisplayId()!=display.getDisplayId()
-       ||display.getDisplayId()!=Display.DEFAULT_DISPLAY||display.getRotation()!=0)return;
+       ||display.getDisplayId()!=Display.DEFAULT_DISPLAY||display.getRotation()!=0)return null;
      RectF box=new RectF();
      bounds.invoke(null,owner,view,true,box,new Rect());
      int[] location=new int[2];layer.getLocationOnScreen(location);box.offset(location[0],location[1]);
      Rect pixels=new Rect();box.round(pixels);
      WindowManager windows=view.getContext().getSystemService(WindowManager.class);
-     if(windows==null)return;
+     if(windows==null)return null;
      Rect viewport=windows.getMaximumWindowMetrics().getBounds();
-     if(pixels.isEmpty()||viewport.height()<=viewport.width()||!viewport.contains(pixels))return;
+     if(pixels.isEmpty()||viewport.height()<=viewport.width()||!viewport.contains(pixels))return null;
      Bundle origin=new Bundle();
      origin.putParcelable("bounds",pixels);
      origin.putParcelable("viewport",viewport);
@@ -87,12 +90,23 @@ final class LauncherPickerOrigin {
      origin.putString("component",intent.getComponent().flattenToString());
      for(String key:new String[]{"instanceToken","selectionSession"})origin.putLong(key,selection.getLong(key));
      for(String key:new String[]{"containerTaskId","userId"})origin.putInt(key,selection.getInt(key,-1));
-     // This call has not requested a thumbnail. Clear only the down marker,
-     // leaving any existing OEM animation and its callbacks alone.
+     Bitmap bitmap=iconBitmap(view);
+     if(bitmap==null||!LauncherOpenChannels.read(origin,loader,view,new RectF(pixels),new RectF(viewport),prestart))return null;
+     origin.putParcelable(ICON,bitmap);
+     return origin;
+   };
+   XposedBridge.hookMethod(preStart,new XC_MethodHook(){
+    @Override protected void beforeHookedMethod(MethodHookParam p) throws ReflectiveOperationException {
+     if(Looper.myLooper()!=Looper.getMainLooper())return;
+     Intent intent=(Intent)p.args[0];View view=(View)p.args[2];
+     if(view==null)return;
+     XposedHelpers.removeAdditionalInstanceField(view,VIEW_ORIGIN);
+     Bundle origin=reader.read(view,intent,true);
+     if(origin==null)return;
      fromDown.setBoolean(null,false);
      XposedHelpers.setAdditionalInstanceField(view,VIEW_ORIGIN,origin);
      p.setResult(null);
-     Log.i("WindowDeck","picker_prestart_skipped session="+selection.getLong("selectionSession"));
+     Log.i("WindowDeck","picker_prestart_skipped session="+origin.getLong("selectionSession"));
     }
    });
    Log.i("WindowDeck","picker_icon_origin_ready");
@@ -134,11 +148,13 @@ final class LauncherPickerOrigin {
  static Bundle consume(View view,Intent intent){
   if(view==null)return null;
   Object value=XposedHelpers.removeAdditionalInstanceField(view,VIEW_ORIGIN);
-  if(!(value instanceof Bundle))return null;
+  if(!(value instanceof Bundle)){
+   if(reader==null||Looper.myLooper()!=Looper.getMainLooper())return null;
+   try{return reader.read(view,intent,false);}
+   catch(ReflectiveOperationException|RuntimeException|LinkageError e){Log.w("WindowDeck","picker_click_origin_unavailable",e);return null;}
+  }
   Bundle origin=(Bundle)value;
   if(!recent(origin)||!intent.getComponent().flattenToString().equals(origin.getString("component")))return null;
-  Bitmap image=iconBitmap(view);
-  if(image!=null)origin.putParcelable(ICON,image);
   return origin;
  }
 

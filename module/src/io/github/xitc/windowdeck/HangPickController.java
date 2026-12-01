@@ -368,6 +368,7 @@ final class HangPickController {
    Bundle origin=request.getBundleExtra(LauncherPickerOrigin.EXTRA);
    if(replaced!=null&&LauncherPickerOrigin.matches(origin,request.getExtras(),launch)){
     fresh.pickerIconOrigin=origin;
+    origin.putInt("previewTask",fresh.sourceTaskId);
     CardMotion.Pose previous=hangReturnPose(replaced);
     if(previous!=null){
      CardSpace space=hangReplacementSpace!=null?hangReplacementSpace:host.cardSpace();

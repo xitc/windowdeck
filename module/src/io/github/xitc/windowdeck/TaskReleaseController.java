@@ -47,7 +47,6 @@ final class TaskReleaseController {
   boolean recovering();
   Runnable recoveryFinish();
   void releasePendingEntrance(WorkbenchSlot s);
-  void releaseInternalIme(WorkbenchSlot s,boolean embedded);
   boolean resumed();
   void removeSlot(WorkbenchSlot s);
   void removeSlot(WorkbenchSlot s,boolean taskGone);
@@ -93,7 +92,6 @@ void releaseSlot(WorkbenchSlot s){releaseSlot(s,false);}
   host.abortSideSort("task_release");
   if(host.taskRotationRun()!=null&&host.taskRotationRun().slot==s)host.finishTaskRotation(host.taskRotationRun(),"released");
   if(s.released)return;
-  host.releaseInternalIme(s,true);
   s.drawEvidence.invalidate();
   // The retained SurfaceView keeps showing the same task during fullscreen
   // handoff. Remove our projective transform while the leash is still ours;
@@ -268,7 +266,6 @@ void releaseSlot(WorkbenchSlot s){releaseSlot(s,false);}
  }
  void rebindEmbedded(WorkbenchSlot s,int task){
   if(s.surface==null||s.released||host.closing()||s.renderBounds.isEmpty())return;
-  host.releaseInternalIme(s,false);
   s.sourceTaskId=task;s.taskId=-1;s.failed=false;s.windowDrawn=false;
   try{
    Bundle config=new Bundle();config.putInt("scenario",2);config.putParcelable("launchBounds",new Rect(s.renderBounds));

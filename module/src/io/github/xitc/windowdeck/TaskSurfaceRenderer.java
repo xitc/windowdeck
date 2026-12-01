@@ -76,7 +76,6 @@ final class TaskSurfaceRenderer {
   RotationIdentity readIdentity(ActivityManager.RunningTaskInfo task);
   boolean recovering();
   void refreshIme();
-  void releaseInternalIme(WorkbenchSlot slot,boolean embedded);
   void refreshStatus();
   void removeSlot(WorkbenchSlot s);
   void removeSlot(WorkbenchSlot s,boolean taskGone);
@@ -164,10 +163,10 @@ final class TaskSurfaceRenderer {
   // moving — but it has no reason to hold the whole rail, because side cards are previews
   // either way. Both flags now drop at the first committed entrance frame rather than at the
   // end of the animation (TODO D3); finishArrival() keeps the 1500 ms escape hatch.
-  boolean blocked=s.imeBlocked||s.layoutResize.pending||host.taskRotationRun()!=null||host.switching()||host.switchPreparation().pending()||host.recovering()||host.handoffPresentation();
+  boolean blocked=s.layoutResize.pending||host.taskRotationRun()!=null||host.switching()||host.switchPreparation().pending()||host.recovering()||host.handoffPresentation();
   boolean entranceRunning=host.entranceInputBlocked()||host.animation()!=null||host.addAnimation()!=null;
   boolean preview=!isPrimary||blocked||entranceRunning;s.card.preview=preview;
-  s.card.gesturesEnabled=!s.imeBlocked&&!s.layoutResize.pending&&host.layoutSwitchVisuals()==null&&host.taskRotationRun()==null&&!host.handoffPresentation()&&TransitionPolicy.gesturesEnabled(isPrimary,host.recovering(),entranceRunning,host.entranceInputBlocked());s.card.vertical=effectiveMode()==PaneLayout.TOP_BOTTOM;s.pin.setVisibility(s.pinned?View.VISIBLE:View.GONE);
+  s.card.gesturesEnabled=!s.layoutResize.pending&&host.layoutSwitchVisuals()==null&&host.taskRotationRun()==null&&!host.handoffPresentation()&&TransitionPolicy.gesturesEnabled(isPrimary,host.recovering(),entranceRunning,host.entranceInputBlocked());s.card.vertical=effectiveMode()==PaneLayout.TOP_BOTTOM;s.pin.setVisibility(s.pinned?View.VISIBLE:View.GONE);
   s.card.setContentDescription(s.label+(isPrimary?"主应用，顶部菜单":"，点击切换，长按管理"));
   s.icon.setVisibility(isPrimary?View.GONE:View.VISIBLE);
   positionCardBadges(s,isPrimary);
@@ -233,8 +232,6 @@ final class TaskSurfaceRenderer {
    target=new int[]{s.layoutRatioFallback.width(),s.layoutRatioFallback.height()};
   boolean ratio=target[0]!=size[0]||target[1]!=size[1];
   s.baseRenderBounds.set(0,0,target[0],target[1]);
-  // The controller owns the temporary viewport and its configuration barrier.
-  if(s.imeOwned)return;
   if(s.renderBounds.width()!=target[0]||s.renderBounds.height()!=target[1]){
    boolean changedRatio=!s.renderBounds.isEmpty()&&(ratio||s.layoutRatioApplied);
    s.renderBounds.set(0,0,target[0],target[1]);s.drawEvidence.invalidate();s.fittedPose=null;
@@ -308,7 +305,7 @@ final class TaskSurfaceRenderer {
  void resizeSurface(WorkbenchSlot s){
   if(s.surface==null||s.released||s.renderBounds.isEmpty())return;
   boolean measure=host.switching();long start=measure?System.nanoTime():0;
-  if(!s.imeOwned&&(s.resizedTask!=s.taskId||!s.resizedBounds.equals(s.renderBounds))){
+  if(s.resizedTask!=s.taskId||!s.resizedBounds.equals(s.renderBounds)){
    try{rom.resizeMethod.invoke(s.surface,new Rect(s.renderBounds));s.resizedBounds.set(s.renderBounds);s.resizedTask=s.taskId;}
    catch(Throwable e){host.fail(e);}
    finally{if(measure)host.recordResize(System.nanoTime()-start);}
@@ -358,7 +355,6 @@ final class TaskSurfaceRenderer {
    if(rom.reparentAlign!=null)rom.reparentAlign.setInt(s.surface,preview&&!rotate?2:0);
   }catch(Throwable e){host.fail(e);return;}
   int w=Math.max(1,width),h=Math.max(1,height);
-  if(s.imeHeight>0&&!preview&&!rotate)h=ImeViewport.plateHeight(h,s.baseRenderBounds.height(),s.imeHeight);
   FrameLayout.LayoutParams lp=(FrameLayout.LayoutParams)s.surface.getLayoutParams();
   if(lp.width!=w||lp.height!=h){lp.width=w;lp.height=h;s.surface.setLayoutParams(lp);}
   s.surface.setPivotX(0);s.surface.setPivotY(0);s.surface.setScaleX(1);s.surface.setScaleY(1);
@@ -381,7 +377,6 @@ final class TaskSurfaceRenderer {
    slot.surface=(View)rom.canvas.constructor.newInstance(host.context());
    EmbeddedTaskGuard.watch(slot.surface,host.taskId(),embedded->{
     slot.embedded=embedded;
-    if(!embedded)host.releaseInternalIme(slot,false);
     if(!embedded&&host.fullscreenRun()!=null&&host.fullscreenRun().lifecycle.open()&&host.fullscreenRun().main==slot){host.abortFullscreen(host.fullscreenRun(),"task_detached",true);return;}
     if(!embedded){if(host.taskRotationRun()!=null&&host.taskRotationRun().slot==slot)host.finishTaskRotation(host.taskRotationRun(),"detached");slot.layoutResize.cancel();slot.drawEvidence.invalidate();slot.resizedTask=-1;slot.fittedPose=null;clearProjection(slot);Log.i(TAG,"task_transform_released slot="+slot.id+" task="+slot.taskId);}
     else refitEmbeddedTask(slot);
@@ -408,7 +403,7 @@ final class TaskSurfaceRenderer {
      ComponentName top=(ComponentName)args[1];
      int id=(Integer)args[0];if(slot.sourceTaskId>=0&&slot.taskId<0&&id!=slot.sourceTaskId){slot.failed=true;Log.e(TAG,"add_existing_identity_mismatch expected="+slot.sourceTaskId+" actual="+id);handler.post(()->{if(host.replacements().current()!=null&&host.replacements().current().fresh==slot)host.replacements().cancel(host.replacements().current(),"identity_mismatch");else host.removeSlot(slot,true);});return null;}
      if(host.replacements().current()!=null&&host.replacements().current().fresh==slot&&!host.replacements().bind(host.replacements().current(),id)){slot.failed=true;handler.post(()->{if(host.replacements().current()!=null&&host.replacements().current().fresh==slot)host.replacements().cancel(host.replacements().current(),"task_changed");});return null;}
-     boolean firstTask=slot.taskId<0,taskChanged=slot.taskId!=id;if(taskChanged){host.releaseInternalIme(slot,false);Log.i(TAG,"task_ready slot="+slot.id+" task="+id);}slot.taskId=id;
+     boolean firstTask=slot.taskId<0,taskChanged=slot.taskId!=id;if(taskChanged){Log.i(TAG,"task_ready slot="+slot.id+" task="+id);}slot.taskId=id;
      if(taskChanged){slot.layoutResize.cancel();slot.layoutRatioRejectedTask=-2;slot.layoutRatioFallback.setEmpty();}
      if(firstTask&&slot.layoutRatioApplied){
       int token=slot.layoutResize.begin(id,slot.renderBounds.width(),slot.renderBounds.height(),SystemClock.uptimeMillis());
@@ -431,12 +426,6 @@ final class TaskSurfaceRenderer {
      if(info!=null&&requested!=null&&info.taskId==slot.taskId){
       RotationIdentity callbackIdentity=host.readIdentity(info);
       host.applyRotationIdentity(slot,info.taskId,info,true);
-      // A keyboard viewport can be wider than tall without a rotation request.
-      // Include late viewport callbacks after restoration. Real direction requests
-      // still win, and an actual landscape configuration is never normalized.
-      if(slot.imeConfigTask==info.taskId&&ImeTaskResize.portrait(info)
-        &&requested.width()==slot.baseRenderBounds.width()&&requested.height()>0&&requested.height()<=slot.baseRenderBounds.height())
-       requested=new Rect(slot.baseRenderBounds);
       int rotation=TaskIdentityController.taskRotation(info);
       if(slot.taskOrientation.update(info.taskId,callbackIdentity.rotationClass,requested.left,requested.top,requested.right,requested.bottom,rotation)){
        int axis=slot.taskOrientation.axis();
@@ -538,7 +527,6 @@ final class TaskSurfaceRenderer {
  CardMotion.Pose currentPose(WorkbenchSlot s){
   if(s.released||!s.embedded||s.surface==null)return null;
   float[] box=cardBox(s);
-  if(s.imeHeight>0&&s.motionPose==null)box[3]=s.surface.getHeight()*s.card.getScaleY();
   CardMotion.Pose pose=s.motionPose!=null?s.motionPose:s.fittedPose;
   if(s.motionPose==null){
    try{if(s.fittedTask!=s.taskId||s.fittedAxis!=s.orientationAxis||!s.fittedBounds.equals(s.renderBounds)||s.fittedLayer!=LiveTaskContent.layerId((SurfaceControl)rom.taskLeash.get(s.surface)))pose=null;}
@@ -550,7 +538,6 @@ final class TaskSurfaceRenderer {
   if(s.motionPose!=null)return s.motionPose;
   boolean preview=session.slots.indexOf(s)!=session.primary;
   float[] box=cardBox(s),quad=displayQuad(s,w,h);int[] src=presentationSize(s);
-  if(s.imeHeight>0&&!preview&&s.motionPose==null)box[3]=h*s.card.getScaleY();
   int[] crop=new int[]{0,0,src[0],src[1]};
   for(int i=0;i<8;i+=2){quad[i]*=box[2]/Math.max(1,w);quad[i+1]*=box[3]/Math.max(1,h);}
   float radius=(s.renderRadius<0?cardRadius(!preview):s.renderRadius)*Math.min(s.card.getScaleX(),s.card.getScaleY());

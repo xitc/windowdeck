@@ -71,6 +71,7 @@ final class HandoffCover {
  private Bundle pickerOrigin;
  private Supplier<Bitmap> pickerWallpaper;
  private PickerIconDrawable pickerIcon;
+ private Bitmap pickerContent;
  private ArrivalMotion.DesktopPath pickerPath;
  private Runnable pickerFrame;
  private long pickerLastFrame,pickerFrameGap;
@@ -587,6 +588,15 @@ final class HandoffCover {
   if(!closed&&!dispatched&&displaySnapshot&&bitmapHasContent&&"hang_front".equals(reason)
     &&LauncherPickerOrigin.image(origin)!=null&&usable(wallpaper.get())){
    pickerOrigin=origin;pickerWallpaper=wallpaper;
+   int task=origin.getInt("previewTask",-1);
+   if(task>=0)new Thread(()->{
+    Bitmap frame=captureTask(task);
+    if(usable(frame)&&frame.getWidth()<frame.getHeight()&&visibleTaskFrame(frame))
+     main.post(()->{if(!closed&&pickerOrigin==origin){
+      pickerContent=frame;
+      Log.i(TAG,"picker_preview_task_ready task="+task);
+     }});
+   },"WindowDeck-picker-preview").start();
   }
  }
  private void startPickerIcon(){
@@ -608,11 +618,13 @@ final class HandoffCover {
   Bitmap wallpaper=pickerWallpaper.get();
   if(!usable(wallpaper))return;
   int[] source=ArrivalMotion.desktopIconBox(bounds.left-location[0],bounds.top-location[1],bounds.width(),bounds.height());
+  pickerPath=LauncherOpenChannels.path(pickerOrigin,source,target);
+  if(pickerPath==null)return;
+  float endRadius=Ui.dp(view.getContext(),Ui.MAIN_RADIUS);
   PickerIconDrawable icon=new PickerIconDrawable(view.getResources(),image);
   icon.place(source[0],source[1],source[2],source[3]);
   view.getOverlay().add(icon);
   pickerIcon=icon;
-  pickerPath=new ArrivalMotion.DesktopPath(source,target,SystemClock.uptimeMillis(),ValueAnimator.getDurationScale());
   pickerFrame=()->{
    if(pickerPath==null||view==null)return;
    long now=SystemClock.uptimeMillis();
@@ -620,14 +632,15 @@ final class HandoffCover {
    pickerLastFrame=now;
    pickerFrames++;
    ArrivalMotion.DesktopFrame sample=pickerPath.prelude(now);
-   float[] next=pickerPath.iconBounds(sample.box(0,0));
+   float[] box=sample.box(0,0);
    view.postOnAnimation(pickerFrame);
    Bitmap backdrop=usable(wallpaper)?wallpaper:pickerWallpaper.get();
-   scene.pickerBackdrop(backdrop,EntranceMotion.backdropFraction(pickerPath.elapsed(now)/MotionSpec.CROSS_FADE_MS));
+   float windowAlpha=pickerPath.windowAlpha(box);
+   scene.pickerBackdrop(backdrop,windowAlpha);
    if(Log.isLoggable("WindowDeckMotion",Log.DEBUG))
     Log.d("WindowDeckMotion","picker_cover center_size="+java.util.Arrays.toString(sample.value)
      +" velocity_px_ms="+java.util.Arrays.toString(sample.velocity));
-   if(!icon.place(next[0],next[1],next[2],next[3]))return;
+   if(!icon.placePreview(box,pickerPath.radius(pickerPath.lastPreludeTime(),endRadius),windowAlpha,pickerContent))return;
    if(++pickerMovedFrames==1)
     view.getViewTreeObserver().registerFrameCommitCallback(()->main.post(()->{
      if(!closed&&pickerIcon==icon)Log.i(TAG,"picker_icon_motion_frame ms="+(SystemClock.uptimeMillis()-started));
@@ -1070,7 +1083,7 @@ final class HandoffCover {
   pickerLastFrame=pickerFrameGap=0;
   pickerFrame=null;pickerPath=null;
   if(pickerIcon!=null&&view!=null)view.getOverlay().remove(pickerIcon);
-  pickerIcon=null;pickerOrigin=null;pickerWallpaper=null;
+  pickerIcon=null;pickerOrigin=null;pickerWallpaper=null;pickerContent=null;
   if(scene!=null)scene.pickerBackdrop(null,0f);
  }
 }

@@ -103,6 +103,9 @@ final class LauncherExistingAppHook {
     if(!select){
      selection.putParcelable("selectedIntent",new Intent(intent));
      Bundle origin=LauncherStartDiagnostics.pickerOrigin(intent,selection);
+     if(selection.getBoolean("replacing")&&(origin==null||LauncherPickerOrigin.image(origin)==null)){
+      Log.i("WindowDeck","picker_native_open_missing_origin package="+pkg);return;
+     }
      if(origin!=null)selection.putBundle(LauncherPickerOrigin.EXTRA,origin);
     }
     Object receiver=p.thisObject;java.lang.reflect.Member method=p.method;Object[] args=p.args.clone();args[4]=new Intent(intent);if(args[6]!=null)args[6]=new Bundle((Bundle)args[6]);

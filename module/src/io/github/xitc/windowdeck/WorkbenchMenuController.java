@@ -70,7 +70,6 @@ final class WorkbenchMenuController {
   boolean switching();
   int taskId();
   TaskIdentityController.RotationRun taskRotationRun();
-  void toggleImeFloating();
   void toggleLayout();
   boolean sideOnRight();
   void toggleSidePosition();
@@ -186,17 +185,16 @@ final class WorkbenchMenuController {
   int color=night?ControlBarMetrics.MENU_TEXT_NIGHT:ControlBarMetrics.MENU_TEXT;
   int width=ControlBarMetrics.menuWidth(host.resources().getDisplayMetrics().density);
   Context menuContext=MenuChrome.themed(host.context(),night);
-  String keyboard="悬浮键盘："+(CanvasImeBridge.floating()?"开":"关");
   boolean sidePosition=host.layoutMode()==PaneLayout.LEFT_RIGHT;
-  String[] items=sidePosition?new String[]{"全屏","切换布局","替换应用","关闭",keyboard,host.sideOnRight()?"侧窗移至左侧":"侧窗移至右侧"}:
-    new String[]{"全屏","切换布局","替换应用","关闭",keyboard};
-  int[] glyphs=sidePosition?new int[]{MenuChrome.FULLSCREEN,MenuChrome.LAYOUT,MenuChrome.REPLACE,MenuChrome.CLOSE,MenuChrome.KEYBOARD,MenuChrome.LAYOUT}:
-    new int[]{MenuChrome.FULLSCREEN,MenuChrome.LAYOUT,MenuChrome.REPLACE,MenuChrome.CLOSE,MenuChrome.KEYBOARD};
+  String[] items=sidePosition?new String[]{"全屏","切换布局","替换应用","关闭",host.sideOnRight()?"侧窗移至左侧":"侧窗移至右侧"}:
+    new String[]{"全屏","切换布局","替换应用","关闭"};
+  int[] glyphs=sidePosition?new int[]{MenuChrome.FULLSCREEN,MenuChrome.LAYOUT,MenuChrome.REPLACE,MenuChrome.CLOSE,MenuChrome.LAYOUT}:
+    new int[]{MenuChrome.FULLSCREEN,MenuChrome.LAYOUT,MenuChrome.REPLACE,MenuChrome.CLOSE};
   java.util.function.IntConsumer action=which->{
    if(which<0||which>=items.length)return;
    dismissPrimaryMenu();
    if(host.closing()||recovering||host.replacementRetiring()||dragging!=null||session.slots.isEmpty()||session.slots.get(session.primary)!=main)return;
-   if(which==0)host.exitToFullscreen();else if(which==1)host.toggleLayout();else if(which==2)host.hangForReplace();else if(which==3)removeSlot(main);else if(which==4)host.toggleImeFloating();else host.toggleSidePosition();
+   if(which==0)host.exitToFullscreen();else if(which==1)host.toggleLayout();else if(which==2)host.hangForReplace();else if(which==3)removeSlot(main);else host.toggleSidePosition();
   };
   int[] loc=new int[2];host.stage().getLocationOnScreen(loc);
   android.util.DisplayMetrics dm=host.resources().getDisplayMetrics();
