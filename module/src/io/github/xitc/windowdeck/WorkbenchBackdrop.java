@@ -85,7 +85,7 @@ final class WorkbenchBackdrop {
   if(rotation==appliedRotation&&size[0]==appliedW&&size[1]==appliedH&&owned!=null)return;
   refresh("config");
  }
- void onResume(){restoreSurface();}
+ void onResume(){scheduleRefresh("resume");restoreSurface();}
  private final Runnable restoreUnderlay=()->{
   if(!attached||activity==null||activity.isFinishing())return;
   if(!usable(owned)){refresh("resume");return;}
@@ -148,11 +148,13 @@ final class WorkbenchBackdrop {
  }
  private Prepared load(Activity host,int rotation,int displayW,int displayH){
   try{
-   Bitmap src=fetchDrawable(host);
+   Bitmap custom=WorkbenchWallpaper.read(host);
+   Bitmap src=custom!=null?custom:fetchDrawable(host);
    if(!usable(src))return Prepared.fallback("empty");
-   Bitmap prepared=prepare(src,rotation,displayW,displayH);
+   Bitmap prepared;
+   try{prepared=prepare(src,rotation,displayW,displayH);}finally{recycle(custom);}
    if(!usable(prepared))return Prepared.fallback("prepare");
-   return new Prepared(prepared,"wallpaper",lightWallpaper(host));
+   return new Prepared(prepared,"wallpaper",custom==null&&lightWallpaper(host));
   }catch(Throwable e){
    Log.w(TAG,"backdrop_load_failed",e);
    return Prepared.fallback(e.getClass().getSimpleName());
@@ -277,11 +279,11 @@ final class WorkbenchBackdrop {
   }catch(Throwable e){Log.w(TAG,"backdrop_drawable_failed",e);return null;}
  }
  static Bitmap preparePortrait(Context context,int width,int height){
-  Bitmap prepared=null;
+  Bitmap prepared=null,custom=WorkbenchWallpaper.read(context);
   try{
-   prepared=prepare(fetchDrawable(context),0,width,height);
+   prepared=prepare(custom!=null?custom:fetchDrawable(context),0,width,height);
    return usable(prepared)?prepared.copy(Bitmap.Config.HARDWARE,false):null;
-  }finally{recycle(prepared);}
+  }finally{recycle(prepared);recycle(custom);}
  }
  void adoptPortrait(Bundle data){
   try(HardwareBuffer buffer=data.getParcelable(HandoffProtocol.ENTRANCE_WALLPAPER,HardwareBuffer.class)){

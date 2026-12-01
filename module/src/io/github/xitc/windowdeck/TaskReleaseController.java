@@ -47,6 +47,7 @@ final class TaskReleaseController {
   boolean recovering();
   Runnable recoveryFinish();
   void releasePendingEntrance(WorkbenchSlot s);
+  void releaseInternalIme(WorkbenchSlot s,boolean embedded);
   boolean resumed();
   void removeSlot(WorkbenchSlot s);
   void removeSlot(WorkbenchSlot s,boolean taskGone);
@@ -92,6 +93,7 @@ void releaseSlot(WorkbenchSlot s){releaseSlot(s,false);}
   host.abortSideSort("task_release");
   if(host.taskRotationRun()!=null&&host.taskRotationRun().slot==s)host.finishTaskRotation(host.taskRotationRun(),"released");
   if(s.released)return;
+  host.releaseInternalIme(s,true);
   s.drawEvidence.invalidate();
   // The retained SurfaceView keeps showing the same task during fullscreen
   // handoff. Remove our projective transform while the leash is still ours;
@@ -188,19 +190,46 @@ void releaseSlot(WorkbenchSlot s){releaseSlot(s,false);}
  }
  void restoreContainerFocus(){
   if(host.closing()||host.finishing())return;
-  try{reorderTask(host.taskId(),true);for(WorkbenchSlot s:session.slots)if(!s.released&&s.taskId>=0){reorderTask(s.taskId,true);host.syncSurface(s);}Log.i(TAG,"container_reordered task="+host.taskId());}catch(Throwable e){host.fail(e);}
+  try{
+   List<Integer> tasks=new ArrayList<>();
+   List<WorkbenchSlot> active=new ArrayList<>();
+   int container=host.taskId();
+   tasks.add(container);
+   for(WorkbenchSlot slot:session.slots)if(!slot.released&&slot.taskId>=0){
+    tasks.add(slot.taskId);
+    active.add(slot);
+   }
+   // Restore the container, then its children in their existing order, in one WCT.
+   // Separate synchronous task queries and transactions block the same UI thread
+   // that advances the desktop icon cover during replacement.
+   reorderTasks(tasks,true);
+   for(WorkbenchSlot slot:active)host.syncSurface(slot);
+   Log.i(TAG,"container_reordered task="+container+" reordered_tasks="+tasks.size());
+  }catch(Throwable e){host.fail(e);}
  }
  void reorderTask(int id,boolean front) throws Exception {
-  java.util.List<?> tasks=rom.canvas.tasks();
-  for(Object value:tasks){ActivityManager.RunningTaskInfo task=(ActivityManager.RunningTaskInfo)value;if(task.taskId!=id)continue;
-   Class<?> token=Class.forName("android.window.WindowContainerToken"),wct=Class.forName("android.window.WindowContainerTransaction");
-   Object tx=wct.getConstructor().newInstance(),t=task.getClass().getField("token").get(task);
-   if(front)wct.getMethod("setHidden",token,boolean.class).invoke(tx,t,false);
-   if(!front)wct.getMethod("setAlwaysOnTop",token,boolean.class).invoke(tx,t,false);
-   wct.getMethod("reorder",token,boolean.class).invoke(tx,t,front);
-   Class<?> organizer=Class.forName("android.window.WindowOrganizer");organizer.getMethod("applyTransaction",wct).invoke(organizer.getConstructor().newInstance(),tx);return;
+  reorderTasks(Collections.singletonList(id),front);
+ }
+ private void reorderTasks(List<Integer> ids,boolean front) throws Exception {
+  Map<Integer,ActivityManager.RunningTaskInfo> byId=new HashMap<>();
+  for(Object value:rom.canvas.tasks()){
+   ActivityManager.RunningTaskInfo task=(ActivityManager.RunningTaskInfo)value;
+   byId.putIfAbsent(task.taskId,task);
   }
-  throw new IllegalStateException("Missing task "+id);
+  Class<?> token=Class.forName("android.window.WindowContainerToken");
+  Class<?> wct=Class.forName("android.window.WindowContainerTransaction");
+  Method visibility=wct.getMethod(front?"setHidden":"setAlwaysOnTop",token,boolean.class);
+  Method reorder=wct.getMethod("reorder",token,boolean.class);
+  Object tx=wct.getConstructor().newInstance();
+  for(int id:ids){
+   ActivityManager.RunningTaskInfo task=byId.get(id);
+   if(task==null)throw new IllegalStateException("Missing task "+id);
+   Object taskToken=task.getClass().getField("token").get(task);
+   visibility.invoke(tx,taskToken,false);
+   reorder.invoke(tx,taskToken,front);
+  }
+  Class<?> organizer=Class.forName("android.window.WindowOrganizer");
+  organizer.getMethod("applyTransaction",wct).invoke(organizer.getConstructor().newInstance(),tx);
  }
  void releaseWindows(){if(host.replacements().current()!=null)host.replacements().cancel(host.replacements().current(),"release");host.cancelSwitchPreparation("release");host.clearRecoveryCovers();host.cancelDrag();host.cancelAnimation();handler.removeCallbacksAndMessages(null);for(WorkbenchSlot s:new ArrayList<>(session.slots))releaseSlot(s);}
  void onEmbeddedTaskVanished(WorkbenchSlot s,int task){
@@ -239,6 +268,7 @@ void releaseSlot(WorkbenchSlot s){releaseSlot(s,false);}
  }
  void rebindEmbedded(WorkbenchSlot s,int task){
   if(s.surface==null||s.released||host.closing()||s.renderBounds.isEmpty())return;
+  host.releaseInternalIme(s,false);
   s.sourceTaskId=task;s.taskId=-1;s.failed=false;s.windowDrawn=false;
   try{
    Bundle config=new Bundle();config.putInt("scenario",2);config.putParcelable("launchBounds",new Rect(s.renderBounds));

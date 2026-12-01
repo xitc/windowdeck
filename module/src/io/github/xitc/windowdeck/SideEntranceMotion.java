@@ -12,8 +12,11 @@ final class SideEntranceMotion {
 
  /** The rail includes its outer inset and its separation from the allocated main box. */
  static int[] start(int[] target,int mode,int railExtent){
+  return start(target,mode,railExtent,false);
+ }
+ static int[] start(int[] target,int mode,int railExtent,boolean right){
   int[] from=target.clone();
-  from[mode==PaneLayout.TOP_BOTTOM?1:0]-=Math.max(1,railExtent);
+  from[mode==PaneLayout.TOP_BOTTOM?1:0]+=(right&&mode==PaneLayout.LEFT_RIGHT?1:-1)*Math.max(1,railExtent);
   return from;
  }
 

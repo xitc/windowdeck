@@ -14,6 +14,7 @@ import android.graphics.Shader;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -29,6 +30,7 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import de.robv.android.xposed.XposedHelpers;
 
 /** C17 transition buffer. Independent of the recents leash; never reparents the live task.
@@ -65,6 +67,14 @@ final class HandoffCover {
  private AddPreview addPreview;
  private Bitmap bitmap;
  private boolean bitmapHasContent;
+ private boolean displaySnapshot;
+ private Bundle pickerOrigin;
+ private Supplier<Bitmap> pickerWallpaper;
+ private PickerIconDrawable pickerIcon;
+ private ArrivalMotion.DesktopPath pickerPath;
+ private Runnable pickerFrame;
+ private long pickerLastFrame,pickerFrameGap;
+ private int pickerFrames,pickerMovedFrames;
  private Bitmap sourceFrame;
  private Bitmap poseSnapshot;
  private IBinder sourceToken;
@@ -366,6 +376,7 @@ final class HandoffCover {
    if(!usable(captured))throw new IllegalStateException("No cover bitmap");
    cover.bitmap=captured;
    cover.bitmapHasContent=capturedHasContent;
+   cover.displaySnapshot="display".equals(source);
    // Launcher stays portrait while the source display can be landscape. Its
    // maximum WindowMetrics therefore cannot describe a display capture. Keep
    // the full returned buffer and its own coordinate size; never crop to the
@@ -398,6 +409,10 @@ final class HandoffCover {
     int viewportTurns=DisplayGeometry.viewportTurns(cover.captureWidth,cover.captureHeight,cover.width,cover.height,
       cover.captureRotation,wmRotation,context.getDisplay().getRotation());
     if(viewportTurns<0){cover.close("viewport_geometry_changed");return;}
+    if(cover.pickerPath!=null&&(viewportTurns!=0||vw!=cover.captureWidth||vh!=cover.captureHeight)){
+     cover.pickerPath.abandon();
+     cover.clearPickerIcon();
+    }
     cover.viewportTurns=viewportTurns;
     cover.scene.rebase(viewportTurns);
     Log.i(TAG,"handoff_cover_layout reason="+reason+" viewport="+cover.width+"x"+cover.height+" wm_rotation="+wmRotation+" context_rotation="+context.getDisplay().getRotation()+" turns="+viewportTurns);
@@ -567,6 +582,66 @@ final class HandoffCover {
   if(releaseFrame!=null&&!releaseFrame.mayDispatch())return;
   if(conceal&&!releaseShown){main.postDelayed(commitTimeout,MotionSpec.FRAME_TIMEOUT_MS);return;}
   armDispatch();
+ }
+ void preparePickerIcon(Bundle origin,Supplier<Bitmap> wallpaper){
+  if(!closed&&!dispatched&&displaySnapshot&&bitmapHasContent&&"hang_front".equals(reason)
+    &&LauncherPickerOrigin.image(origin)!=null&&usable(wallpaper.get())){
+   pickerOrigin=origin;pickerWallpaper=wallpaper;
+  }
+ }
+ private void startPickerIcon(){
+  if(pickerOrigin==null||view==null||viewportTurns!=0||captureRotation!=0
+    ||pickerOrigin.getInt("rotation",-1)!=0||pickerOrigin.getInt("display",-1)!=0)return;
+  Rect viewport=pickerOrigin.getParcelable("viewport",Rect.class);
+  Rect bounds=pickerOrigin.getParcelable("bounds",Rect.class);
+  Bitmap image=LauncherPickerOrigin.image(pickerOrigin);
+  if(image==null||viewport==null||bounds==null||bounds.isEmpty()||!viewport.contains(bounds)
+    ||viewport.width()!=captureWidth||viewport.height()!=captureHeight
+    ||view.getWidth()!=captureWidth||view.getHeight()!=captureHeight)return;
+  int[] location=new int[2];view.getLocationOnScreen(location);
+  if(location[0]!=0||location[1]!=0||viewport.left!=0||viewport.top!=0||!ValueAnimator.areAnimatorsEnabled())return;
+  float[] target=pickerOrigin.getFloatArray("previewBox");
+  if(target==null||target.length!=4)return;
+  for(float v:target)if(!Float.isFinite(v))return;
+  if(target[0]<0||target[1]<0||target[2]<=0||target[3]<=0
+    ||target[0]+target[2]>captureWidth||target[1]+target[3]>captureHeight)return;
+  Bitmap wallpaper=pickerWallpaper.get();
+  if(!usable(wallpaper))return;
+  int[] source=ArrivalMotion.desktopIconBox(bounds.left-location[0],bounds.top-location[1],bounds.width(),bounds.height());
+  PickerIconDrawable icon=new PickerIconDrawable(view.getResources(),image);
+  icon.place(source[0],source[1],source[2],source[3]);
+  view.getOverlay().add(icon);
+  pickerIcon=icon;
+  pickerPath=new ArrivalMotion.DesktopPath(source,target,SystemClock.uptimeMillis(),ValueAnimator.getDurationScale());
+  pickerFrame=()->{
+   if(pickerPath==null||view==null)return;
+   long now=SystemClock.uptimeMillis();
+   if(pickerFrames>0)pickerFrameGap=Math.max(pickerFrameGap,now-pickerLastFrame);
+   pickerLastFrame=now;
+   pickerFrames++;
+   ArrivalMotion.DesktopFrame sample=pickerPath.prelude(now);
+   float[] next=pickerPath.iconBounds(sample.box(0,0));
+   view.postOnAnimation(pickerFrame);
+   Bitmap backdrop=usable(wallpaper)?wallpaper:pickerWallpaper.get();
+   scene.pickerBackdrop(backdrop,EntranceMotion.backdropFraction(pickerPath.elapsed(now)/MotionSpec.CROSS_FADE_MS));
+   if(Log.isLoggable("WindowDeckMotion",Log.DEBUG))
+    Log.d("WindowDeckMotion","picker_cover center_size="+java.util.Arrays.toString(sample.value)
+     +" velocity_px_ms="+java.util.Arrays.toString(sample.velocity));
+   if(!icon.place(next[0],next[1],next[2],next[3]))return;
+   if(++pickerMovedFrames==1)
+    view.getViewTreeObserver().registerFrameCommitCallback(()->main.post(()->{
+     if(!closed&&pickerIcon==icon)Log.i(TAG,"picker_icon_motion_frame ms="+(SystemClock.uptimeMillis()-started));
+    }));
+  };
+  Log.i(TAG,"picker_icon_motion_start ms="+(SystemClock.uptimeMillis()-started));
+  view.postOnAnimation(pickerFrame);
+ }
+ ArrivalMotion.DesktopPath pickerPath(Bundle origin,Rect viewport){
+  if(closed||pickerOrigin!=origin||pickerPath==null||view==null||viewportTurns!=0
+    ||view.getWidth()!=captureWidth||view.getHeight()!=captureHeight)return null;
+  int[] location=new int[2];view.getLocationOnScreen(location);
+  if(location[0]!=viewport.left||location[1]!=viewport.top)return null;
+  return pickerPath;
  }
  /** The release bitmap has been drawn. Present that buffer before the portrait host starts. */
  private void showRelease(){
@@ -840,7 +915,7 @@ final class HandoffCover {
   if(geometry==null)return !awaitingRail;
   if(!RailEntrance.valid(geometry)||!usable(frame))return false;
   if(geometry[0]!=Math.min(captureWidth,captureHeight)||geometry[1]!=Math.max(captureWidth,captureHeight)
-    ||frame.getWidth()!=(geometry[2]==PaneLayout.LEFT_RIGHT?geometry[3]:geometry[0])
+    ||frame.getWidth()!=(geometry[2]==PaneLayout.LEFT_RIGHT?Math.abs(geometry[3]):geometry[0])
     ||frame.getHeight()!=(geometry[2]==PaneLayout.TOP_BOTTOM?geometry[3]:geometry[1]))return false;
   if(railGeometry!=null)return java.util.Arrays.equals(railGeometry,geometry);
   railGeometry=geometry.clone();scene.rail(frame,railGeometry);awaitingRail=false;
@@ -965,6 +1040,8 @@ final class HandoffCover {
   if(closed)reason=closedReason;
   dispatched=true;main.removeCallbacks(commitTimeout);
   if(!"frame_committed".equals(reason))close(reason);
+  else if(pickerOrigin!=null)try{startPickerIcon();}
+  catch(RuntimeException e){clearPickerIcon();Log.w(TAG,"picker_icon_motion_unavailable",e);}
   Log.i(TAG,"handoff_cover_dispatch reason="+reason+" ms="+(SystemClock.uptimeMillis()-started));
   Runnable action=destination;destination=null;action.run();
  }
@@ -975,6 +1052,7 @@ final class HandoffCover {
   main.removeCallbacks(commitTimeout);main.removeCallbacks(releaseTimeout);
   if(backgroundMotion!=null){backgroundMotion.cancel();backgroundMotion=null;}
   if(motion!=null){ValueAnimator old=motion;motion=null;old.cancel();}
+  clearPickerIcon();
   hideUnderlay();
   if(view!=null){if(!visualDetached)try{windows.removeViewImmediate(view);}catch(Throwable e){Log.w(TAG,"handoff_cover_remove",e);}view.removeAllViews();view=null;}
   // Let RenderThread release its bitmap reference naturally after window teardown.
@@ -983,5 +1061,16 @@ final class HandoffCover {
   Consumer<Boolean> result=motionResult;motionResult=null;if(result!=null)result.accept(false);
   if(closedListener!=null)closedListener.accept(why);
   if(destination!=null)dispatch(why);
+ }
+ private void clearPickerIcon(){
+  if(pickerFrame!=null&&view!=null)view.removeCallbacks(pickerFrame);
+  if(pickerFrames>0)Log.i(TAG,"picker_icon_motion_stats callbacks="+pickerFrames+" moved="+pickerMovedFrames
+   +" callback_gap_max_ms="+pickerFrameGap);
+  pickerFrames=pickerMovedFrames=0;
+  pickerLastFrame=pickerFrameGap=0;
+  pickerFrame=null;pickerPath=null;
+  if(pickerIcon!=null&&view!=null)view.getOverlay().remove(pickerIcon);
+  pickerIcon=null;pickerOrigin=null;pickerWallpaper=null;
+  if(scene!=null)scene.pickerBackdrop(null,0f);
  }
 }

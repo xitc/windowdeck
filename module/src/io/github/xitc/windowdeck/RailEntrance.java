@@ -6,8 +6,10 @@ final class RailEntrance {
  static boolean valid(int[] value){
   return value!=null&&value.length==4&&value[0]>0&&value[1]>value[0]
     &&(value[2]==PaneLayout.LEFT_RIGHT||value[2]==PaneLayout.TOP_BOTTOM)
-    &&value[3]>0&&value[3]<=(value[2]==PaneLayout.LEFT_RIGHT?value[0]:value[1]);
+    &&value[3]!=0&&(value[2]==PaneLayout.LEFT_RIGHT||value[3]>0)
+    &&Math.abs((long)value[3])<=(value[2]==PaneLayout.LEFT_RIGHT?value[0]:value[1]);
  }
+ static int originX(int[] geometry){return geometry[3]<0?geometry[0]+geometry[3]:0;}
  static float offset(int extent,long elapsed){
   return -extent*(1-CornerGesture.enterFraction(Math.max(0,Math.min(1,elapsed/(float)DURATION_MS))));
  }

@@ -258,6 +258,9 @@ final class SwipeSourceFrame {
    int mainPercent=MainWindowSettings.read(panel.getContext(),CardLayout.MAIN_DEFAULT_PERCENT);
    int[] card=LandscapeEntrance.card(shortEdge,longEdge-top,0,top,unit,longEdge,shortEdge,mainPercent);
    if(card==null)return;
+   if(MainWindowSettings.readLayout(panel.getContext()).getBoolean(SideWindowSettings.RIGHT,false)){
+    int left=card[0];card[0]=shortEdge-card[2];card[2]=shortEdge-left;
+   }
    RectF predicted=new RectF(card[0],card[1],card[2],card[3]);
    Log.i(TAG,"swipe_landscape_plan stage="+shortEdge+"x"+(longEdge-top)+" origin=0,"+top+" card="+predicted);
    cover.planRelease(releaseRect,releaseRadius,predicted,Ui.dp(panel.getContext(),Ui.MAIN_RADIUS),0,velocity,released);

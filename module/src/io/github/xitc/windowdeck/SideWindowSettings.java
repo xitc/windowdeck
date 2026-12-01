@@ -15,6 +15,19 @@ import java.util.function.Consumer;
 final class SideWindowSettings {
  static final String PREF_FILE="MainActivity",PREF="atomic_rotate";
  static final String QUERY=BuildIdentity.APPLICATION_ID+".QUERY_SIDE_PERSPECTIVE";
+ static final String RIGHT="side_on_right",WRITE_RIGHT="set_side_on_right";
+ static boolean writeRight(Context context,boolean right){
+  Bundle value=new Bundle();value.putBoolean(RIGHT,right);
+  try{
+   Bundle answer=context.getContentResolver().call(uri(),WRITE_RIGHT,null,value);
+   return answer!=null&&answer.containsKey(RIGHT)&&answer.getBoolean(RIGHT)==right;
+  }catch(Exception e){Log.w("WindowDeck","side_position_write_failed",e);return false;}
+ }
+ static boolean rightLocal(Context context){return context.getSharedPreferences(PREF_FILE,0).getBoolean(RIGHT,false);}
+ static boolean saveRight(Context context,boolean right){
+  if(!context.getSharedPreferences(PREF_FILE,0).edit().putBoolean(RIGHT,right).commit())return false;
+  context.getContentResolver().notifyChange(uri(),null);return true;
+ }
  static Uri uri(){return Uri.parse(BuildIdentity.STATE_URI+"/"+PREF);}
  static boolean local(Context context){
   android.content.SharedPreferences prefs=context.getSharedPreferences(PREF_FILE,0);

@@ -84,6 +84,7 @@ final class HangPickController {
   WorkbenchSlot validateSourceTask(int id,int user) throws Exception;
   WindowManager windowManager();
   void withEntranceCover(String reason,Runnable action);
+  void withEntranceCover(String reason,Bundle pickerOrigin,Runnable action);
   CardMotion.Pose currentPose(WorkbenchSlot s);
  }
 
@@ -305,7 +306,11 @@ final class HangPickController {
  }
  void bringWorkbenchForward(){bringWorkbenchForward(null);}
  void bringWorkbenchForward(Runnable afterRaised){
-  host.withEntranceCover("hang_front",()->{
+  bringWorkbenchForward(null,afterRaised);
+ }
+ private void bringWorkbenchForward(WorkbenchSlot picker,Runnable afterRaised){
+  host.withEntranceCover("hang_front",picker==null?null:picker.pickerIconOrigin,()->{
+   if(picker!=null&&pendingPickerLaunch!=picker)return;
    try{host.reorderTask(host.taskId(),true);Log.i(TAG,"hang_front container="+host.taskId());}
    catch(Throwable e){
     Log.w(TAG,"hang_front_failed",e);
@@ -360,6 +365,16 @@ final class HangPickController {
    WorkbenchSlot replaced=hangReplace?session.slots.get(session.primary):null;
    if(replaced!=null&&replaced.pinned)return false;
    WorkbenchSlot fresh=validatePickerLaunch(launch,replaced,user);if(fresh.sourceUserId<0)fresh.sourceUserId=user;
+   Bundle origin=request.getBundleExtra(LauncherPickerOrigin.EXTRA);
+   if(replaced!=null&&LauncherPickerOrigin.matches(origin,request.getExtras(),launch)){
+    fresh.pickerIconOrigin=origin;
+    CardMotion.Pose previous=hangReturnPose(replaced);
+    if(previous!=null){
+     CardSpace space=hangReplacementSpace!=null?hangReplacementSpace:host.cardSpace();
+     origin.putFloatArray("previewBox",new float[]{
+      space.x+previous.box[0],space.y+previous.box[1],previous.box[2],previous.box[3]});
+    }
+   }
    // Reserve the first selection before raising the host. Creating a FlexibleTaskView
    // in a stopped Activity could start its task before destination geometry exists.
    lastSelectionSession=request.getLongExtra("selectionSession",0);
@@ -376,7 +391,9 @@ final class HangPickController {
    };
    handler.postDelayed(pickerLaunchTimeout,5000);
    Log.i(TAG,"picker_launch_accepted package="+pkg+" task="+fresh.sourceTaskId+" session="+lastSelectionSession+" replace="+(replaced!=null));
-   bringWorkbenchForward(()->handler.post(this::consumePickerLaunch));
+   bringWorkbenchForward(fresh,()->handler.post(()->{
+    if(pendingPickerLaunch==fresh)consumePickerLaunch();
+   }));
    return true;
   }catch(Throwable e){
    Log.w(TAG,"picker_launch_rejected package="+pkg,e);
@@ -412,7 +429,7 @@ final class HangPickController {
   if(pickerLaunchTimeout!=null){handler.removeCallbacks(pickerLaunchTimeout);pickerLaunchTimeout=null;}
   try{
    if(replaced!=null&&(session.slots.isEmpty()||session.slots.get(session.primary)!=replaced||replaced.pinned))throw new IllegalStateException("替换目标已变化");
-   hangReplace=replaced!=null;fresh.pickerLaunch=true;
+   hangReplace=replaced!=null;fresh.pickerLaunch=true;fresh.pickerReplacement=hangReplace;
    host.attachTaskEntrance(fresh,replaced!=null,replaced==null,new Intent());
    Log.i(TAG,"picker_launch_embedded_requested slot="+fresh.id+" task="+fresh.sourceTaskId+" container="+host.taskId()+" scenario=2");
   }catch(Throwable e){

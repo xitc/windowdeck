@@ -30,6 +30,10 @@ final class HandoffRail {
   int n=slots.size();poses=new CardMotion.Pose[n];widths=new int[n];heights=new int[n];presented=new int[n];maxEdges=new int[n];rotated=new boolean[n];copies=new SurfaceControl[n];
   origin=new int[2];stage.getLocationOnScreen(origin);
   View root=stage.getRootView();int mode=host.effectiveMode();float extent=1;
+  CardLayout.Result layout=host.cardGeometry();
+  int[] side=layout.add;
+  for(int i=0;i<layout.cards.length;i++)if(i!=session.primary){side=layout.cards[i];break;}
+  boolean right=mode==PaneLayout.LEFT_RIGHT&&side!=null&&side[0]>stage.getWidth()/2;
   try{
    for(int i=0;i<n;i++){
     WorkbenchSlot s=slots.get(i);int w=s.surface.getWidth(),h=s.surface.getHeight();
@@ -39,13 +43,13 @@ final class HandoffRail {
     maxEdges[i]=Math.max(1,Math.min(1024,(int)Math.ceil(Math.max(box[2]-box[0],box[3]-box[1]))));
     copies[i]=(SurfaceControl)XposedHelpers.newInstance(SurfaceControl.class,rom.taskLeash.get(s.surface),"WindowDeckEntranceRail");
     int axis=mode==PaneLayout.TOP_BOTTOM?1:0;
-    for(int j=axis;j<8;j+=2)extent=Math.max(extent,origin[axis]+poses[i].quad[j]);
+    for(int j=axis;j<8;j+=2)extent=Math.max(extent,right?root.getWidth()-origin[axis]-poses[i].quad[j]:origin[axis]+poses[i].quad[j]);
    }
    if(add!=null&&add.getVisibility()==View.VISIBLE){
     int[] where=new int[2];add.getLocationOnScreen(where);
-    extent=Math.max(extent,mode==PaneLayout.TOP_BOTTOM?where[1]+add.getHeight():where[0]+add.getWidth());
+    extent=Math.max(extent,mode==PaneLayout.TOP_BOTTOM?where[1]+add.getHeight():right?root.getWidth()-where[0]:where[0]+add.getWidth());
    }
-   geometry=new int[]{root.getWidth(),root.getHeight(),mode,(int)Math.ceil(extent)+1};
+   geometry=new int[]{root.getWidth(),root.getHeight(),mode,(right?-1:1)*((int)Math.ceil(extent)+1)};
    if(!RailEntrance.valid(geometry))throw new IllegalStateException("Unmeasured entrance rail");
   }catch(Exception e){releaseCopies();throw e;}
  }
@@ -69,10 +73,10 @@ final class HandoffRail {
   })){releaseCopies();ready.accept(this);}
  }
  private Bitmap compose(LayoutSnapshots pixels){
-  int w=geometry[2]==PaneLayout.LEFT_RIGHT?geometry[3]:geometry[0],h=geometry[2]==PaneLayout.TOP_BOTTOM?geometry[3]:geometry[1];
+  int w=geometry[2]==PaneLayout.LEFT_RIGHT?Math.abs(geometry[3]):geometry[0],h=geometry[2]==PaneLayout.TOP_BOTTOM?geometry[3]:geometry[1];
   Bitmap software=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);
   try{
-   Canvas canvas=new Canvas(software);canvas.translate(origin[0],origin[1]);
+   Canvas canvas=new Canvas(software);canvas.translate(origin[0]-RailEntrance.originX(geometry),origin[1]);
    for(int i=0;i<slots.size();i++){
     Bitmap task=pixels.take(i);
     try{

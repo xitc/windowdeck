@@ -5,20 +5,20 @@ import android.content.pm.*;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.widget.*;
-import java.io.*;
 import java.util.*;
 public final class MainActivity extends Activity {
  private static final int SLOTS=Caps.MAX_TASKS;
- private static final String[] DEFAULT_COMPONENTS={"com.coloros.calculator/com.android.calculator2.Calculator","com.android.settings/.Settings","","",""};
  private static final String[] DEFAULT_LABELS={"计算器","设置","未添加","未添加","未添加"};
- private final String[] components=new String[SLOTS];
+ private String[] components;
  private final String[] labels=new String[SLOTS];
  private final SettingsRow[] picks=new SettingsRow[SLOTS];
  private DiagnosticsSettings diagnostics;
+ private boolean wallpaperImporting;
  private LinearLayout body; private TextView status; private SettingsRow start;
  private boolean atomicRotate=AtomicPresentation.DEFAULT,originalPlus=HangPlace.DEFAULT;
  protected void onCreate(Bundle state){super.onCreate(state);
-  for(int i=0;i<SLOTS;i++){components[i]=getPreferences(0).getString("component"+i,DEFAULT_COMPONENTS[i]);labels[i]=getPreferences(0).getString("label"+i,DEFAULT_LABELS[i]);}
+  components=WorkbenchLaunch.selectedComponents(this);
+  for(int i=0;i<SLOTS;i++)labels[i]=getPreferences(0).getString("label"+i,DEFAULT_LABELS[i]);
   atomicRotate=SideWindowSettings.local(this);
   originalPlus=getPreferences(0).getBoolean(HangPlace.PREF,HangPlace.DEFAULT);
   LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);
@@ -39,6 +39,18 @@ public final class MainActivity extends Activity {
  }
  @Override protected void onActivityResult(int request,int result,Intent data){
   super.onActivityResult(request,result,data);
+  if(request==WorkbenchWallpaper.REQUEST&&result==RESULT_OK&&data!=null&&data.getData()!=null){
+   if(wallpaperImporting)return;
+   wallpaperImporting=true;status.setText("正在保存壁纸…");
+   android.net.Uri image=data.getData();Context app=getApplicationContext();
+   new Thread(()->{
+    String message;
+    try{WorkbenchWallpaper.importImage(app,image);message="工作台壁纸已保存，返回工作台生效。";}
+    catch(Exception|OutOfMemoryError e){message="图片读取失败，原壁纸已保留。";}
+    final String outcome=message;
+    runOnUiThread(()->{wallpaperImporting=false;if(!isDestroyed())status.setText(outcome);});
+   },"WindowDeckWallpaperImport").start();
+  }
   if(request==DiagnosticsSettings.EXPORT_REQUEST)diagnostics.onResult(result,data);
  }
  private void header(){
@@ -63,6 +75,16 @@ public final class MainActivity extends Activity {
  }
  private void workGroup(){
   LinearLayout card=group("工作台");
+  SettingsRow wallpaper=SettingsRow.action(this,SettingsGlyph.SIZE,SettingsTheme.purple(this),"工作台背景壁纸","选择图片或恢复系统壁纸",null);
+  wallpaper.view.setOnClickListener(v->{
+   if(wallpaperImporting){status.setText("正在保存壁纸，请稍候。");return;}
+   new AlertDialog.Builder(this).setTitle("工作台背景壁纸").setItems(new String[]{"选择图片","恢复系统壁纸"},(d,n)->{
+    if(n==1){WorkbenchWallpaper.file(this).delete();status.setText("已恢复系统壁纸，返回工作台生效。");}
+    else try{startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE),WorkbenchWallpaper.REQUEST);}
+    catch(ActivityNotFoundException e){status.setText("找不到系统图片选择器。");}
+   }).show();
+  });
+  card.addView(wallpaper.view);
   SettingsRow size=SettingsRow.action(this,SettingsGlyph.SIZE,SettingsTheme.blue(this),"主窗口大小","按比例缩放主窗，侧窗自动让位",MainWindowSettings.local(this)+"%");
   size.view.setOnClickListener(v->MainWindowSettings.show(this,size.value));
   card.addView(size.view);
@@ -75,14 +97,27 @@ public final class MainActivity extends Activity {
   SettingsRow resume=SettingsRow.action(this,SettingsGlyph.RESUME,SettingsTheme.blue(this),"打开 / 恢复当前工作台","回到已保存的窗口组合",null);
   resume.view.setOnClickListener(v->launch(true));
   card.addView(resume.view);
+  SettingsRow tile=SettingsRow.action(this,SettingsGlyph.RESUME,SettingsTheme.blue(this),"添加快捷磁贴","从控制中心把当前应用带入工作台",null);
+  tile.view.setOnClickListener(v->addWorkbenchTile());
+  card.addView(tile.view);
   start=SettingsRow.action(this,SettingsGlyph.NEW,SettingsTheme.green(this),"用所选应用新建工作台","会替换当前多窗口容器",null);
   start.view.setOnClickListener(v->launch(false));
   card.addView(start.view);
  }
+ private void addWorkbenchTile(){
+  StatusBarManager manager=getSystemService(StatusBarManager.class);
+  if(manager==null){status.setText("请在控制中心编辑磁贴，添加“多窗工作台”。");return;}
+  manager.requestAddTileService(new ComponentName(this,WorkbenchTile.class),getText(R.string.workbench_tile_label),
+   android.graphics.drawable.Icon.createWithResource(this,R.drawable.ic_workbench_tile),getMainExecutor(),result->{
+    if(result==StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED)status.setText("已添加“多窗工作台”磁贴。");
+    else if(result==StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED)status.setText("控制中心已有“多窗工作台”磁贴。");
+    else if(result!=StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_NOT_ADDED)status.setText("请在控制中心编辑磁贴，添加“多窗工作台”。");
+   });
+ }
  private void sideGroup(){
   LinearLayout card=group("侧窗");
   SettingsRow trapezoid=SettingsRow.switchRow(this,SettingsGlyph.SIDE,SettingsTheme.orange(this),"侧窗梯形",
-   "左右布局右边、上下布局底边朝整排中线收缩，主窗保持矩形",atomicRotate,wanted->{
+   "靠主窗的一边朝整排中线收缩，主窗保持矩形",atomicRotate,wanted->{
    if(!SideWindowSettings.save(this,wanted)){status.setText("侧窗梯形设置保存失败，请重试。");return false;}
    atomicRotate=wanted;return true;
   });
@@ -146,26 +181,10 @@ public final class MainActivity extends Activity {
  }
  static String componentWithUser(ComponentName component,int user){return component.flattenToString()+(user>0?"|"+user:"");}
  private void savePick(int slot,String component,String label){components[slot]=component;labels[slot]=label;picks[slot].setValue(label);getPreferences(0).edit().putString("component"+slot,component).putString("label"+slot,label).apply();}
- private static String quote(String s){return "'"+s.replace("'","'\\''")+"'";}
  private void launch(boolean resume){
-  ComponentName first=ComponentName.unflattenFromString(userPart(components[0])[0]),second=ComponentName.unflattenFromString(userPart(components[1])[0]);
-  // Same package in a different Android user is allowed: that is the 应用分身 twin.
-  if(first==null||second==null||(first.getPackageName().equals(second.getPackageName())
-    &&userPart(components[0])[1].equals(userPart(components[1])[1]))){status.setText("请选择两个不同的应用。");return;}
+  String command=WorkbenchLaunch.command(components,atomicRotate,resume);
+  if(command==null){status.setText(WorkbenchLaunch.SELECT_APPS);return;}
   start.setEnabled(false);status.setText("正在请求 Root 并启动…");
-  String[] extra={"c","d","e"};
-  StringBuilder cmd=new StringBuilder("am start --user 0 -f ").append(resume?"0x30020000":"0x10008000")
-    .append(" -n com.oplus.pscanvas/.canvasmode.canvas.ContainerActivity --ez windowdeck_workbench_v1 true")
-    .append(" --ez ").append(AtomicPresentation.EXTRA).append(" ").append(atomicRotate)
-    .append(" --es windowdeck_app_a ").append(quote(components[0]))
-    .append(" --es windowdeck_app_b ").append(quote(components[1]));
-  for(int i=2;i<SLOTS;i++)if(!components[i].isEmpty())cmd.append(" --es windowdeck_app_").append(extra[i-2]).append(" ").append(quote(components[i]));
-  final String command=cmd.toString();
-  new Thread(()->{try{
-   Process p=new ProcessBuilder("su","-c",command).redirectErrorStream(true).start();
-   if(!p.waitFor(30,java.util.concurrent.TimeUnit.SECONDS)){p.destroy();throw new IOException("Root 授权超时，请在管理器中检查本应用权限");}
-   ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] buf=new byte[1024];int n;while((n=p.getInputStream().read(buf))!=-1)out.write(buf,0,n);
-   String result=out.toString("UTF-8");int exit=p.exitValue();runOnUiThread(()->{start.setEnabled(true);status.setText(exit==0&&!result.contains("Error")?"启动请求已发送。若未出现工作台，请确认模块已启用并重启 OplusFlexibleWindowUI。":"启动失败："+result);});
-  }catch(Exception e){runOnUiThread(()->{start.setEnabled(true);status.setText(e instanceof IOException?"无法调用 Root。请在 KernelSU / Magisk 中给“多窗工作台”授予超级用户权限，再点击启动。\n"+e.getMessage():"启动失败："+e.getMessage());});}},"WorkbenchLaunch").start();
+  WorkbenchLaunch.send(command,(success,message)->{start.setEnabled(true);status.setText(message);});
  }
 }

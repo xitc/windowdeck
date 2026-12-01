@@ -48,6 +48,14 @@ final class CardLayout {
   main[2]=width;main[3]=height;
   return result;
  }
+ /** Mirror placement after scaling; application content is never mirrored. */
+ static Result side(Result result,int width,int mode,boolean right){
+  if(result!=null&&right&&mode==PaneLayout.LEFT_RIGHT){
+   for(int[] box:result.cards)box[0]=width-box[0]-box[2];
+   if(result.add!=null)result.add[0]=width-result.add[0]-result.add[2];
+  }
+  return result;
+ }
  static void contain(int[] box,int contentW,int contentH){
   if(contentW<=0||contentH<=0||box[2]<=0||box[3]<=0)return;
   double scale=Math.min(box[2]/(double)contentW,box[3]/(double)contentH);

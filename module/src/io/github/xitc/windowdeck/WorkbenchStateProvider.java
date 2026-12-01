@@ -34,6 +34,12 @@ public final class WorkbenchStateProvider extends ContentProvider {
    prefs.edit().putInt("container",container).putInt("count",count).putLong("token",token).apply();
    Log.i("WindowDeck","state_published container="+container+" count="+count);return Bundle.EMPTY;
   }
+  if(SideWindowSettings.WRITE_RIGHT.equals(method)){
+   if(!host||extras==null||!extras.containsKey(SideWindowSettings.RIGHT))return null;
+   boolean right=extras.getBoolean(SideWindowSettings.RIGHT);
+   if(!SideWindowSettings.saveRight(getContext(),right))return null;
+   Bundle answer=new Bundle();answer.putBoolean(SideWindowSettings.RIGHT,right);return answer;
+  }
   if(SideWindowSettings.PREF.equals(method)){
    if(!host)return null;
    Bundle answer=new Bundle();answer.putBoolean(SideWindowSettings.PREF,SideWindowSettings.local(getContext()));return answer;
@@ -54,6 +60,7 @@ public final class WorkbenchStateProvider extends ContentProvider {
    if(!host&&!launcher)return null;
    Bundle answer=new Bundle();
    answer.putInt(MainWindowSettings.PREF,MainWindowSettings.local(getContext()));
+   answer.putBoolean(SideWindowSettings.RIGHT,SideWindowSettings.rightLocal(getContext()));
    answer.putBoolean(SideWindowSettings.PREF,SideWindowSettings.local(getContext()));
    return answer;
   }
@@ -70,6 +77,14 @@ public final class WorkbenchStateProvider extends ContentProvider {
   }
   if(!"state".equals(method))return null;
   Bundle state=new Bundle();state.putInt("container",prefs.getInt("container",-1));state.putInt("count",prefs.getInt("count",0));return state;
+ }
+ @Override public android.os.ParcelFileDescriptor openFile(Uri uri,String mode) throws java.io.FileNotFoundException {
+  if(!"r".equals(mode)||!("/"+WorkbenchWallpaper.PATH).equals(uri.getPath()))throw new java.io.FileNotFoundException();
+  boolean allowed=Binder.getCallingUid()==android.os.Process.myUid();
+  String[] packages=getContext().getPackageManager().getPackagesForUid(Binder.getCallingUid());
+  if(packages!=null)for(String pkg:packages)allowed|="com.android.launcher".equals(pkg)||"com.oplus.pscanvas".equals(pkg);
+  if(!allowed)throw new SecurityException("Wallpaper caller not allowed");
+  return android.os.ParcelFileDescriptor.open(WorkbenchWallpaper.file(getContext()).getBaseFile(),android.os.ParcelFileDescriptor.MODE_READ_ONLY);
  }
  public Cursor query(Uri uri,String[] projection,String selection,String[] selectionArgs,String sortOrder){return null;}
  public String getType(Uri uri){return null;}

@@ -30,9 +30,12 @@ final class TaskFrontBinder {
   rotationHint(options);
   // The independent handoff cover already supplies a preview. A starting-window
   // snapshot of the container contains the OLD main and fades over the new layout.
-  android.app.ActivityOptions.class.getMethod("setDisableStartingWindow",boolean.class).invoke(options,true);
+  disableStartingWindow(options);
   android.util.Log.i("WindowDeck","handoff_options version="+Version.NAME+" rotation_animation=3 starting_window=false caller="+context.getPackageName());
   return options.toBundle();
+ }
+ static void disableStartingWindow(android.app.ActivityOptions options) throws Exception {
+  android.app.ActivityOptions.class.getMethod("setDisableStartingWindow",boolean.class).invoke(options,true);
  }
  private static void rotationHint(android.app.ActivityOptions options) throws Exception {
   android.app.ActivityOptions.class.getMethod("setRotationAnimationHint",int.class).invoke(options,

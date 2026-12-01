@@ -6,7 +6,7 @@ final class LayoutSwitchMotion {
  static final int BLUR_RADIUS=100;
  static float progress(float time){return SideEntranceMotion.spring(time);}
  static float offset(float extent,float progress,boolean entering){
-  return -Math.max(1,extent)*(entering?1-progress:progress);
+  return -Math.copySign(Math.max(1,Math.abs(extent)),extent)*(entering?1-progress:progress);
  }
  static CardMotion.Pose incoming(CardMotion.Pose target,int mode,float extent,float progress){
   float[] box=target.box.clone();box[mode==PaneLayout.TOP_BOTTOM?1:0]+=offset(extent,progress,true);
@@ -21,6 +21,16 @@ final class LayoutSwitchMotion {
   }
   if(add!=null)extent=Math.max(extent,add[axis]+add[axis+2]);
   return extent+1;
+ }
+ static float extent(CardMotion.Pose[] poses,int main,int mode,int[] add,int width,boolean right){
+  if(!right||mode!=PaneLayout.LEFT_RIGHT)return extent(poses,main,mode,add);
+  float distance=1;
+  for(int i=0;i<poses.length;i++)if(i!=main){
+   for(int j=0;j<8;j+=2)distance=Math.max(distance,width-poses[i].quad[j]);
+   distance=Math.max(distance,width-poses[i].box[0]);
+  }
+  if(add!=null)distance=Math.max(distance,width-add[0]);
+  return -(distance+1);
  }
  /** ValueAnimator's default accelerate/decelerate curve, sampled on elapsed time. */
  static int blurRadius(float time){

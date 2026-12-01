@@ -38,6 +38,11 @@ final class CardPerspective {
   return new float[]{0,0,w,0,second-left,h,first-left,h};
  }
  /** A shared horizon may lie beyond a card, on either axis. Never clip that overflow. */
+ static float[] side(float[] quad,int width,boolean right){
+  if(!right)return quad;
+  // Reverse corner correspondence as well as X, preserving the content winding.
+  return new float[]{width-quad[2],quad[3],width-quad[0],quad[1],width-quad[6],quad[7],width-quad[4],quad[5]};
+ }
  static int[] bounds(int w,int h,float[] quad){
   float left=0,top=0,right=w,bottom=h;
   for(int i=0;i<8;i+=2){left=Math.min(left,quad[i]);right=Math.max(right,quad[i]);top=Math.min(top,quad[i+1]);bottom=Math.max(bottom,quad[i+1]);}

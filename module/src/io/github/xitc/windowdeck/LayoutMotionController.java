@@ -75,6 +75,7 @@ final class LayoutMotionController {
   boolean screenArrival();
   void setMotionFitListener(ViewTreeObserver.OnPreDrawListener value);
   CanvasStage stage();
+  void updateNaturalBounds();
   TextView status();
   boolean stopped();
   void submitMotionFit(SurfaceControl.Transaction fit);
@@ -95,6 +96,7 @@ final class LayoutMotionController {
 
  private static final String TAG="WindowDeck";
 
+ boolean sideRight;
  int layoutMode=PaneLayout.LEFT_RIGHT;
  int mainWindowPercent=CardLayout.MAIN_DEFAULT_PERCENT;
  LayoutSwitchVisuals layoutSwitchVisuals;
@@ -191,7 +193,7 @@ final class LayoutMotionController {
   if(source==null){Log.w(TAG,"layout_switch_rejected reason=source_not_ready");return;}
   CardMotion.Pose[] poses=new CardMotion.Pose[session.slots.size()];
   for(int i=0;i<session.slots.size();i++)poses[i]=source.source(session.slots.get(i));
-  int oldMode=layoutMode;float extent=LayoutSwitchMotion.extent(poses,session.primary,oldMode,host.cardGeometry().add);
+  int oldMode=layoutMode;float extent=LayoutSwitchMotion.extent(poses,session.primary,oldMode,host.cardGeometry().add,host.stage().getWidth(),sideRight);
   final LayoutPrepareRun run=new LayoutPrepareRun(requested,key,source,session,oldMode,extent);layoutPreparation=run;
   run.timeout=()->finishLayoutPreparation(run,new LayoutSnapshots(run.slots.size()),false);
   Log.i(TAG,"layout_prepare_start tasks="+taskIds()+" timeout_ms="+LayoutPreparation.WAIT_MS+" max_edge="+LayoutPreparation.MAX_EDGE);
@@ -274,6 +276,9 @@ final class LayoutMotionController {
   if(host.sideSortActive())host.abortSideSort("layout_cards");
   cancelLayoutPreparation("layout_changed");
   if(session.slots.isEmpty()||host.closing())return;
+  final IdentityHashMap<WorkbenchSlot,int[]> oldSizes=new IdentityHashMap<>();
+  for(WorkbenchSlot s:session.slots)oldSizes.put(s,host.presentationSize(s));
+  host.updateNaturalBounds();
   CardLayout.Result geometry=host.cardGeometry();host.layoutAddCard(geometry.add);int[][] target=geometry.cards;
   final ArrayList<WorkbenchSlot> current=new ArrayList<>(session.slots);
   if(!animate){clearLayoutSwitch();for(int i=0;i<current.size();i++){WorkbenchSlot s=current.get(i);if(s.card==null)return;s.motionPose=null;host.resetCardTransform(s);host.inputRole(s,i==session.primary);host.apply(s,target[i]);}host.raiseMain();host.layoutCaption();scheduleLayoutEvidence("settled");return;}
@@ -283,13 +288,15 @@ final class LayoutMotionController {
    WorkbenchSlot s=current.get(i);if(s.card==null)return;
    from[i]=source==null?host.currentPose(s):source.source(s);
    if(from[i]==null){Log.w(TAG,"switch_degraded reason=missing_source_pose slot="+s.id+" task="+s.taskId);layoutCards(false);return;}
+   int[] oldSize=oldSizes.get(s),newSize=host.presentationSize(s);
+   from[i]=CardMotion.resizeCrop(from[i],oldSize[0],oldSize[1],newSize[0],newSize[1]);
    int[] r=target[i];to[i]=host.rolePose(s,new float[]{r[0],r[1],r[2],r[3]},i!=session.primary);
   }
   final boolean layoutFlip=layoutSwitchVisuals!=null,rail=layoutFlip&&layoutSwitchRail;
   if(!layoutFlip)layoutRequestStarted=0;
   final long requestedAt=layoutRequestStarted;
   final int mode=host.effectiveMode();
-  final float railExtent=LayoutSwitchMotion.extent(to,session.primary,mode,geometry.add);
+  final float railExtent=LayoutSwitchMotion.extent(to,session.primary,mode,geometry.add,host.stage().getWidth(),sideRight);
   if(rail)for(int i=0;i<current.size();i++)if(i!=session.primary)from[i]=LayoutSwitchMotion.incoming(to[i],mode,railExtent,0);
   final boolean mainSide=oldMain!=null&&!layoutFlip;
   switchDiagnosticTask=mainSide?current.get(session.primary).taskId:-1;
@@ -316,7 +323,7 @@ final class LayoutMotionController {
   MainSideMotion.Curve swapCurve=new MainSideMotion.Curve();
   animation=ValueAnimator.ofFloat(0,1);animation.setDuration(duration);animation.setInterpolator(layoutFlip||springY?t->t:mainSide?swapCurve::sample:MotionSpec::geometry);
   // All slots already own the captured source frame before target layout begins.
-  // Keep render bounds fixed and interpolate crop, corners and screen box together.
+  // Source crop is normalized to the new task size before interpolating geometry.
   for(int i=0;i<current.size();i++){
    WorkbenchSlot s=current.get(i);s.motionPose=from[i];host.inputRole(s,i==session.primary);host.apply(s,target[i]);host.poseCard(s,from[i],to[i]);
   }

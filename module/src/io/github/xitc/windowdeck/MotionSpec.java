@@ -9,7 +9,7 @@ final class MotionSpec {
  static final long ENTRANCE_MS = 420;
  static final long REPLACE_MS = 300;
  static final long MULTI_WINDOW_MS = 600;
- enum Scene { ADD, SIDE_ADD, REPLACE, MULTI_WINDOW }
+ enum Scene { ADD, SIDE_ADD, REPLACE, PICKER_SLIDE, MULTI_WINDOW }
  /** vivo side-list type 1: X uses 350 ms; Y retains ObjectAnimator's default 300 ms. */
  static final long SIDE_ADD_DELAY_MS = 150;
  static final long SIDE_ADD_MS = 350;
@@ -75,7 +75,7 @@ final class MotionSpec {
   return ENTRANCE_MS;
  }
  static long duration(Scene scene){
-  return scene==Scene.SIDE_ADD?SIDE_ADD_TOTAL_MS:scene==Scene.REPLACE?REPLACE_MS:scene==Scene.MULTI_WINDOW?MULTI_WINDOW_MS:ENTRANCE_MS;
+  return scene==Scene.SIDE_ADD?SIDE_ADD_TOTAL_MS:scene==Scene.REPLACE||scene==Scene.PICKER_SLIDE?REPLACE_MS:scene==Scene.MULTI_WINDOW?MULTI_WINDOW_MS:ENTRANCE_MS;
  }
  static float entranceFraction(float fraction,Scene scene,int position){
   return scene==Scene.MULTI_WINDOW?staggered(fraction,position,MULTI_WINDOW_MS):fraction;

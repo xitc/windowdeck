@@ -22,6 +22,7 @@ import android.window.OnBackInvokedDispatcher;
 import java.lang.reflect.*;
 import java.util.*;
 import java.util.concurrent.Executor;
+import java.util.function.BooleanSupplier;
 
 /** Owns cover state for the workbench. The activity is only the nested Host. */
 final class EntranceCoverController {
@@ -100,8 +101,16 @@ void raiseEntranceCover(String reason){
   });
 }
 void withEntranceCover(String reason,Runnable action){
+  withEntranceCover(reason,null,action);
+}
+void withEntranceCover(String reason,Bundle pickerOrigin,Runnable action){
   if(host.closing()||host.finishing())return;
-  if(host.stopped()||host.backgrounded())raiseEntranceCover(reason);
+  if(host.stopped()||host.backgrounded()){
+   boolean creating=entranceCover==null||entranceCover.isClosed();
+   raiseEntranceCover(reason);
+   if(creating&&entranceCover!=null&&pickerOrigin!=null&&host.stage().ownsSurfaceAperture)
+    entranceCover.preparePickerIcon(pickerOrigin,()->host.backdrop()==null?null:host.backdrop().currentBitmap());
+  }
   HandoffCover cover=entranceCover;
   Runnable guarded=()->{if(!host.closing()&&!host.finishing())action.run();};
   if(cover==null)guarded.run();else cover.dispatchWhenDrawn(guarded);
@@ -137,6 +146,7 @@ String entranceSurfaceKey(){
   }
   StringBuilder key=new StringBuilder().append(session.primary).append(':').append(host.stage().getWidth()).append('x').append(host.stage().getHeight());
   for(WorkbenchSlot s:session.slots){
+   if(s.layoutResize.pending){entranceWaitReason="slot="+s.id+" layout_resize_config_pending";return null;}
    if(s.released||s.failed||s.taskId<0||s.surface==null||s.card==null||s.card.isLayoutRequested()||s.surface.isLayoutRequested()){
     entranceWaitReason="slot="+s.id+" task="+s.taskId+" released="+s.released+" failed="+s.failed+" layout_pending";return null;
    }
@@ -230,18 +240,34 @@ void commitCoveredFrame(int generation,String key){
   if(generation!=coverWaitGeneration||entranceCover==null)return;
   if(!key.equals(entranceSurfaceKey())){awaitCoveredSurfaces(generation);return;}
   host.stage().getViewTreeObserver().registerFrameCommitCallback(()->handler.post(()->{
+   presentCoveredFrame(generation,key,()->true,null);
+  }));
+  host.stage().invalidate();
+  // HandoffCover owns the absolute watchdog; retries never extend its deadline.
+}
+void releaseEntranceCoverAfterSourceCommit(String key,BooleanSupplier stillWaiting,Runnable finished){
+  if(entranceCover==null){finished.run();return;}
+  coverReleasePending=true;
+  presentCoveredFrame(++coverWaitGeneration,key,stillWaiting,finished);
+}
+private void presentCoveredFrame(int generation,String key,BooleanSupplier stillWaiting,Runnable finished){
    if(generation!=coverWaitGeneration||entranceCover==null)return;
+   HandoffCover current=entranceCover;
    // Two animation frames on top of the commit, the same margin releaseSlot() uses before it
    // uncovers resumed tasks. A commit is a submission; the compositor presents it a frame later,
    // and closing on the commit itself could expose one frame of the still-hidden launcher.
    host.stage().postOnAnimation(()->host.stage().postOnAnimation(()->{
-    if(generation!=coverWaitGeneration||entranceCover==null)return;
-    if(!key.equals(entranceSurfaceKey())){awaitCoveredSurfaces(generation);return;}
-    closeEntranceCover("frame_committed");unlockEntranceInput();
+    if(generation!=coverWaitGeneration||entranceCover!=current){if(finished!=null)finished.run();return;}
+    if(!stillWaiting.getAsBoolean()){coverReleasePending=false;return;}
+    if(!key.equals(entranceSurfaceKey())){
+     if(finished==null)awaitCoveredSurfaces(generation);
+     else{coverReleasePending=false;finished.run();}
+     return;
+    }
+    closeEntranceCover("frame_committed");
+    if(finished==null)unlockEntranceInput();
+    else{Log.i(TAG,"entrance_cover_reused_arrival_commit");finished.run();}
    }));
-  }));
-  host.stage().invalidate();
-  // HandoffCover owns the absolute watchdog; retries never extend its deadline.
 }
 Bitmap snapshotWorkbench(){
   try{

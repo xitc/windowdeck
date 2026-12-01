@@ -21,6 +21,11 @@ final class CardMotion {
   return new Pose(blend(from.box,to.box,f),blend(from.quad,to.quad,f),
    blend(from.crop,to.crop,f),from.radius+(to.radius-from.radius)*f);
  }
+ static Pose resizeCrop(Pose pose,int oldWidth,int oldHeight,int width,int height){
+  if(oldWidth<1||oldHeight<1||(oldWidth==width&&oldHeight==height))return pose;
+  float sx=width/(float)oldWidth,sy=height/(float)oldHeight;
+  return new Pose(pose.box,pose.quad,new float[]{pose.crop[0]*sx,pose.crop[1]*sy,pose.crop[2]*sx,pose.crop[3]*sy},pose.radius);
+ }
  private static float[] blend(float[] from,float[] to,float f){
   float[] out=new float[from.length];for(int i=0;i<out.length;i++)out[i]=from[i]+(to[i]-from[i])*f;return out;
  }

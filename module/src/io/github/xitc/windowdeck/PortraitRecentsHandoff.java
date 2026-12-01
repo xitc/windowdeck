@@ -159,6 +159,8 @@ final class PortraitRecentsHandoff {
    CardLayout.Result layout=LandscapeEntrance.singleLayout(stageW,stageH,gap,source.width,source.height,
      settings.getInt(MainWindowSettings.PREF,CardLayout.MAIN_DEFAULT_PERCENT));
    if(layout==null)return false;
+   boolean sideRight=settings.getBoolean(SideWindowSettings.RIGHT,false);
+   CardLayout.side(layout,stageW,PaneLayout.LEFT_RIGHT,sideRight);
    int[] target=LandscapeEntrance.screenBox(layout.cards[0],bars.left,top);
    if(target[0]<0||target[1]<0||target[2]>source.width||target[3]>source.height
      ||new RectF(target[0],target[1],target[2],target[3]).equals(from))return false;
@@ -168,13 +170,14 @@ final class PortraitRecentsHandoff {
    int[] add=LandscapeEntrance.screenBox(layout.add,bars.left,top);
    // A transparent preview is above Recents; leave any overlapping chrome to the host.
    float[] addQuad=null;
-   if(from.left>=add[2]&&target[0]>=add[2]){
+   if(sideRight?from.right<=add[0]&&target[2]<=add[0]:from.left>=add[2]&&target[0]>=add[2]){
     int w=add[2]-add[0],h=add[3]-add[1];
     addQuad=settings.getBoolean(SideWindowSettings.PREF,AtomicPresentation.DEFAULT)&&supportsPerspective()?
       CardPerspective.railTargetQuad(w,h,PaneLayout.LEFT_RIGHT,context.getResources().getDisplayMetrics().density,
         true,add[0],add[1],source.width,source.height,PaneLayout.leftRightSideW(stageW,gap)):
       new float[]{0,0,w,0,w,h,0,h};
    }
+   if(addQuad!=null)addQuad=CardPerspective.side(addQuad,add[2]-add[0],sideRight);
    if(recents.active()!=controller||!claim.getAsBoolean())return false;
    if(diagnostics==null){
     diagnostics=HandoffDiagnostics.begin(context.getApplicationContext(),released);

@@ -16,6 +16,8 @@ final class SnapshotMotionView extends View {
  private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
  private final Path outline=new Path(),sourceOutline=new Path();
  private Drawable wallpaper;
+ private Bitmap pickerBackdrop;
+ private float pickerBackdropAlpha;
  private Bitmap rail;
  private int[] railGeometry;
  private long railElapsed;
@@ -64,12 +66,16 @@ final class SnapshotMotionView extends View {
   progress=0;moving=true;invalidate();
  }
  void wallpaper(Drawable value){wallpaper=value;invalidate();}
+ void pickerBackdrop(Bitmap value,float alpha){
+  if(pickerBackdrop==value&&pickerBackdropAlpha==alpha)return;
+  pickerBackdrop=value;pickerBackdropAlpha=alpha;invalidate();
+ }
  void rail(Bitmap frame,int[] geometry){rail=frame;railGeometry=geometry.clone();}
  void railTime(long elapsed){railElapsed=elapsed;}
  private void drawRail(Canvas canvas){
   if(rail==null||rail.isRecycled()||railGeometry==null)return;
   float offset=RailEntrance.offset(railGeometry[3],railElapsed);paint.setAlpha(255);
-  canvas.drawBitmap(rail,railGeometry[2]==PaneLayout.LEFT_RIGHT?offset:0,railGeometry[2]==PaneLayout.TOP_BOTTOM?offset:0,paint);
+  canvas.drawBitmap(rail,railGeometry[2]==PaneLayout.LEFT_RIGHT?RailEntrance.originX(railGeometry)+offset:0,railGeometry[2]==PaneLayout.TOP_BOTTOM?offset:0,paint);
  }
  void progress(float value,float backgroundValue){progress=value;backgroundProgress=backgroundValue;invalidate();}
  /** Screen-space card corners, LT RT RB LB. The stage matrix is already the one this view draws with. */
@@ -120,7 +126,16 @@ final class SnapshotMotionView extends View {
     // changes axis. displayMap already applies that quarter-turn without stretch.
     // Replacing the snapshot with chrome exposes a full gray frame before live.
     if(holdBleed){canvas.drawColor(Ui.CHROME);return;}
-    paint.setAlpha(255);canvas.drawBitmap(release,displayMap,paint);noteRelease();return;
+    boolean pickerVisible=pickerBackdrop!=null&&!pickerBackdrop.isRecycled()&&pickerBackdropAlpha>0f;
+    if(!pickerVisible||pickerBackdropAlpha<1f){
+     paint.setAlpha(255);canvas.drawBitmap(release,displayMap,paint);
+    }
+    if(pickerVisible){
+     paint.setAlpha(Math.round(255*pickerBackdropAlpha));
+     current.set(0,0,getWidth(),getHeight());
+     canvas.drawBitmap(pickerBackdrop,null,current,paint);
+    }
+    noteRelease();return;
    }
    if(sweep){drawSweep(canvas,progress);return;}
   // With no prepared wallpaper, the caller only permits expansion containing the

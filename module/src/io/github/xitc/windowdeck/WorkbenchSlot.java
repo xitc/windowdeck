@@ -3,6 +3,7 @@ package io.github.xitc.windowdeck;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.graphics.Rect;
+import android.os.Bundle;
 import android.view.SurfaceControl;
 import android.view.View;
 import android.widget.ImageView;
@@ -15,9 +16,19 @@ final class WorkbenchSlot {
  final String label;
  int taskId=-1,sourceTaskId=-1,sourceUserId=-1,orientationAxis;
  long pickerSelectionSession;
+ Bundle pickerIconOrigin;
  ComponentName activeComponent;
  Intent launchIntent;
  final Rect renderBounds=new Rect();
+ final Rect baseRenderBounds=new Rect();
+ int imeHeight;
+ int imeConfigTask=-1;
+ boolean imeOwned,imeBlocked;
+ final LayoutResizeState layoutResize=new LayoutResizeState();
+ int layoutRatioRejectedTask=-2;
+ int layoutPolicyGeneration;
+ final Rect layoutRatioFallback=new Rect();
+ boolean layoutRatioApplied;
  boolean failed,released,pinned,windowDrawn,handoffPolling,entranceWaitScheduled,entranceDrawTimedOut,fitPosted;
  SurfaceControl.Transaction transaction;
  volatile boolean embedded=true;
@@ -46,7 +57,7 @@ final class WorkbenchSlot {
  TextView pin;
  View surface;
  int pendingTask=-1;
- boolean quietDetach,pickerLaunch;
+ boolean quietDetach,pickerLaunch,pickerReplacement;
  WorkbenchSlot(int id,ComponentName component,String label){
   this.id=id;this.component=component;this.label=label;
  }

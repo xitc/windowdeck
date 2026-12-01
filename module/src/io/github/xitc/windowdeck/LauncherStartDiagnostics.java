@@ -67,6 +67,7 @@ final class LauncherStartDiagnostics {
   final long created=SystemClock.elapsedRealtime();
   final ComponentName component;
   final int task;
+  Bundle pickerOrigin;
   Request(Intent intent){
    component=intent.getComponent();
    task=LiveWorkbenchState.diagnosticTask(component.getPackageName(),android.os.Process.myUid()/100000);
@@ -82,6 +83,10 @@ final class LauncherStartDiagnostics {
  static String currentId(Intent intent){
   Request value=forIntent(intent);
   return value==null?null:value.id;
+ }
+ static Bundle pickerOrigin(Intent intent,Bundle selection){
+  Request value=forIntent(intent);
+  return value!=null&&LauncherPickerOrigin.matches(value.pickerOrigin,selection,intent)?value.pickerOrigin:null;
  }
  private static Request forIntent(Intent intent){
   Request scoped=active.get();
@@ -125,6 +130,7 @@ final class LauncherStartDiagnostics {
    Class<?> workspace=loader.loadClass("t00"), shortcut=loader.loadClass("s00");
    Class<?> appLauncher=loader.loadClass("com.android.launcher3.views.AppLauncher");
    Field intent=typedField(launch,"b",Intent.class);
+   Field launchView=typedField(launch,"d",View.class);
    Field kind=typedField(launch,"a",loader.loadClass("com.android.launcher.launch.LaunchType"));
    Field queued=typedField(controller,"o",Runnable.class);
    Method submit=coordinator.getDeclaredMethod("b",launch);
@@ -141,7 +147,9 @@ final class LauncherStartDiagnostics {
      Object type=kind.get(p.args[0]);
      String origin=type instanceof Enum<?>&&"ICON".equals(((Enum<?>)type).name())?"icon":"coordinator";
      Object click=XposedHelpers.removeAdditionalInstanceField(p.args[0],CLICK);
-     begin((Intent)intent.get(p.args[0]),origin,click instanceof Click?(Click)click:null,loader);
+     Intent target=(Intent)intent.get(p.args[0]);
+     Request request=begin(target,origin,click instanceof Click?(Click)click:null,loader);
+     if(request!=null&&"icon".equals(origin))request.pickerOrigin=LauncherPickerOrigin.consume((View)launchView.get(p.args[0]),target);
     }
    }));
    hooks.add(XposedBridge.hookMethod(icon,intentScope(2)));
@@ -168,17 +176,18 @@ final class LauncherStartDiagnostics {
    hooks.add(XposedBridge.hookMethod(shortcut.getDeclaredConstructor(appLauncher,Intent.class,Bundle.class,item),rememberDispatch(1)));
    hooks.add(XposedBridge.hookMethod(workspace.getDeclaredMethod("run"),callbackScope("workspace_dispatch")));
    hooks.add(XposedBridge.hookMethod(shortcut.getDeclaredMethod("run"),callbackScope("shortcut_dispatch")));
-   installInput(loader,launcher,item,launch);
+   installInput(loader,launcher,item,launch,launchView);
    Log.i("WindowDeck","launcher_start_diagnostics_ready");
   }catch(ReflectiveOperationException|RuntimeException|LinkageError e){
    for(XC_MethodHook.Unhook hook:hooks)hook.unhook();
    Log.w("WindowDeck","launcher_start_diagnostics_unavailable",e);
   }
  }
- private static void installInput(ClassLoader loader,Class<?> launcher,Class<?> item,Class<?> launch){
+ private static void installInput(ClassLoader loader,Class<?> launcher,Class<?> item,Class<?> launch,Field launchView){
   ArrayList<XC_MethodHook.Unhook> hooks=new ArrayList<>();
   try{
-   installInputHooks(loader,launcher,item,launch,typedField(launch,"d",View.class),hooks);
+   installInputHooks(loader,launcher,item,launch,launchView,hooks);
+   LauncherPickerOrigin.install(loader);
    Log.i("WindowDeck","launcher_start_input_diagnostics_ready");
   }catch(ReflectiveOperationException|RuntimeException|LinkageError e){
    for(XC_MethodHook.Unhook hook:hooks)hook.unhook();
@@ -197,8 +206,10 @@ final class LauncherStartDiagnostics {
     View view=(View)p.thisObject;
     int action=event.getActionMasked();
     if(action==MotionEvent.ACTION_DOWN){
+     LauncherPickerOrigin.clear(view);
      XposedHelpers.setAdditionalInstanceField(view,TOUCH,new Touch(event.getDownTime(),new Time(event.getEventTime())));
     }else if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL){
+     if(action==MotionEvent.ACTION_CANCEL)LauncherPickerOrigin.clear(view);
      Touch observed=touch(view);
      if(observed==null||observed.downTime!=event.getDownTime())observed=new Touch(event.getDownTime(),null);
      observed.terminal=new Time(event.getEventTime());
