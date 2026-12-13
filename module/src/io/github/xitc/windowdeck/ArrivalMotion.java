@@ -8,17 +8,12 @@ final class ArrivalMotion {
   int width=Math.max(1,Math.round(target[2]*.7f)),height=Math.max(1,Math.round(target[3]*.7f));
   return new int[]{target[0]+(target[2]-width)/2,target[1]+(target[3]-height)/2,width,height};
  }
- static int[] pickerSlideStart(int[] target,int mode,int stageWidth,int stageHeight){
-  int axis=mode==PaneLayout.TOP_BOTTOM?1:0;
-  int edge=axis==1?stageHeight:stageWidth;
-  int size=target[axis+2];
-  int[] from=target.clone();
-  // Existing non-icon picker fallback. Launcher-owned opens use their own source.
-  from[axis]=edge-size+Math.max(1,size/4);
-  return from;
- }
  static float replacementRetirement(float raw){
   return EntranceMotion.fraction(Math.max(0f,Math.min(1f,raw*MotionSpec.REPLACE_MS/REPLACE_RETIRE_MS)),0);
+ }
+ /** OriginOS 7 InvisibleTaskEnterMainAnimation fades the entering replacement card 0 -> 1. */
+ static float replacementEnterAlpha(float local){
+  return EntranceMotion.fraction(Math.max(0f,Math.min(1f,local)),0);
  }
  /** C17 Launcher icon open maps size progress through k7a.x before revealing the task. */
  static float desktopWindowAlpha(CardMotion.Pose source,CardMotion.Pose frame,CardMotion.Pose target){
@@ -71,6 +66,74 @@ final class ArrivalMotion {
    }
    values[i]=(float)x;velocities[i]=(float)v;
   }
+  /** Stateless position-only evaluation for thread-safe backdrop sampling. */
+  double position(double t,double offset,double speed){
+   double a=omega*damping;
+   if(damping>1){
+    double d=omega*Math.sqrt(damping*damping-1);
+    double slow=-a+d,fast=-a-d;
+    double w=(speed-fast*offset)/(slow-fast);
+    return w*Math.exp(slow*t)+(offset-w)*Math.exp(fast*t);
+   }
+   double decay=Math.exp(-a*t),b=speed+a*offset;
+   if(damping==1)return decay*(offset+b*t);
+   double d=omega*Math.sqrt(1-damping*damping);
+   return decay*(offset*Math.cos(d*t)+b*Math.sin(d*t)/d);
+  }
+ }
+ static final class BackdropSpring {
+  final OpenSpring spring;
+  final float initial;
+  static boolean valid(float k,float damping,float initial){
+   return Float.isFinite(k)&&k>0&&Float.isFinite(damping)&&damping>0&&Float.isFinite(initial)&&initial>=0&&initial<=1;
+  }
+  BackdropSpring(float k,float damping,float initial){
+   spring=new OpenSpring(k,damping);this.initial=initial;
+  }
+  // The release already contains the initial blur. Blend only the remaining travel.
+  float blend(float nominalMs){
+   return Math.max(0f,Math.min(1f,(float)(1d+spring.position(nominalMs,-1,0))));
+  }
+  /** Exact SRC_OVER split of desktop opacity (1 - blend) across pre-blurred and sharp layers. */
+  void layerAlphas(float blend,boolean hasBlur,float[] out){
+   float total=Math.max(0f,Math.min(1f,1f-blend));
+   if(total<=0f){out[0]=0f;out[1]=0f;return;}
+   if(!hasBlur){out[0]=0f;out[1]=total;return;}
+   float blurWeight=Math.max(0f,Math.min(1f,blend*2.5f));
+   float sharp=total*(1f-blurWeight);
+   float remain=1f-sharp;
+   float blurred=remain>1e-4f?Math.min(1f,(total*blurWeight)/remain):0f;
+   out[0]=blurred;out[1]=sharp;
+  }
+  int addedRadius(float blend){
+   float progress=initial+(1-initial)*blend;
+   return Math.round(Math.max(0,contentRadius(progress)-contentRadius(initial)));
+  }
+  private static float contentRadius(float p){
+   float factor=p<.01f?.1f+10*p:p<.02f?.2f+80*(p-.01f):1f;
+   return 80*p*factor;
+  }
+ }
+ // Normalized position and velocity returned by the installed Launcher's b8a.d.
+ static final class OpenSamples {
+  static final int STEP_MS=4,COUNT=201,CHANNELS=5,STRIDE=CHANNELS*2;
+  final float[] data;
+  OpenSamples(float[] data){this.data=data;}
+  static OpenSamples read(float[] values){
+   if(values==null||values.length!=COUNT*STRIDE)return null;
+   for(float value:values)if(!Float.isFinite(value))return null;
+   for(int i=0;i<STRIDE;i++)if(Math.abs(values[i])>.00001f)return null;
+   return new OpenSamples(values);
+  }
+  boolean evaluate(float ms,int channel,float offset,float[] pos,float[] vel,int index){
+   if(ms<0||ms>(COUNT-1)*STEP_MS)return false;
+   float tick=ms/STEP_MS;
+   int row=(int)tick,a=row*STRIDE+channel*2,b=Math.min(row+1,COUNT-1)*STRIDE+channel*2;
+   float fraction=tick-row;
+   pos[index]=offset*(1f-(data[a]+fraction*(data[b]-data[a])));
+   vel[index]=-offset*(data[a+1]+fraction*(data[b+1]-data[a+1]));
+   return true;
+  }
  }
  static final class DesktopPath {
   private final long started;
@@ -78,9 +141,10 @@ final class ArrivalMotion {
   private final OpenSpring[] springs=new OpenSpring[5];
   private final float[] initial=new float[4],speed=new float[4],destination=new float[4];
   private DesktopFrame latest;
+  OpenSamples samples;
   private float lastPreludeTime;
   private final float[] radiusOffset=new float[1],radiusVelocity=new float[1];
-  private boolean abandoned,widthDriven;
+  private boolean abandoned,widthDriven,sampledPrelude;
   DesktopPath(int[] icon,float[] target,long now,float scale,float[] pairs,float anchor,float radius,float[] alpha){
    float x=(icon[0]+icon[2])*.5f,y=(icon[1]+icon[3])*.5f,size=icon[2]-icon[0];
    started=now;timeScale=scale>0f?scale:1f;iconSize=size;
@@ -89,19 +153,47 @@ final class ArrivalMotion {
    latest=new DesktopFrame(new float[]{x,y,size,size},new float[4]);retarget(target,0,0);
   }
   float elapsed(long now){return Math.max(0,now-started)/timeScale;}
-  DesktopFrame prelude(long now){lastPreludeTime=elapsed(now);return latest=follow(lastPreludeTime);}
+  DesktopFrame prelude(long now){sampledPrelude=true;lastPreludeTime=elapsed(now);return latest=follow(lastPreludeTime);}
   float lastPreludeTime(){return lastPreludeTime;}
+  float sinceHandoff(long frameTime,float hostElapsed){
+   return sampledPrelude?Math.max(0f,elapsed(frameTime)-lastPreludeTime):hostElapsed;
+  }
+  float sideProgress(float travelElapsed,long sideDuration){
+   if(sideDuration<=0L)return 1f;
+   float total=sampledPrelude?lastPreludeTime+travelElapsed:travelElapsed;
+   return Math.max(0f,Math.min(1f,total/(float)sideDuration));
+  }
+  long remainingDuration(boolean hasSideMotion,long sideDuration){
+   long main=settleMillis();
+   if(!hasSideMotion||sideDuration<=0L)return main;
+   long side=sampledPrelude?Math.max(0L,sideDuration-Math.round(lastPreludeTime)):sideDuration;
+   return Math.max(main,side);
+  }
   DesktopFrame latest(){return latest;}
   void abandon(){abandoned=true;}
   boolean available(){return !abandoned;}
   float timeScale(){return timeScale;}
-  float windowAlpha(float[] box){
+  float sizeProgress(float[] box){
    float size=box[widthDriven?2:3],travel=destination[2]-iconSize;
-   if(travel==0)return 1f;
-   return Math.max(0f,Math.min(1f,((size-iconSize)/travel-alphaStart)/(alphaEnd-alphaStart)));
+   if(travel==0f)return 1f;
+   return Math.max(0f,Math.min(1f,(size-iconSize)/travel));
+  }
+  float windowAlpha(float[] box){
+   float progress=sizeProgress(box);
+   return Math.max(0f,Math.min(1f,(progress-alphaStart)/(alphaEnd-alphaStart)));
+  }
+  /** Stay center-cropped while nearly square, then converge to exact fitXY before handoff. */
+  static void previewScale(float boxWidth,float boxHeight,int contentWidth,int contentHeight,float progress,float[] out){
+   float fitX=boxWidth/Math.max(1,contentWidth),fitY=boxHeight/Math.max(1,contentHeight);
+   float crop=Math.max(fitX,fitY);
+   float t=Math.max(0f,Math.min(1f,(progress-.5f)/.5f));
+   float smooth=t*t*(3f-2f*t);
+   out[0]=crop+(fitX-crop)*smooth;
+   out[1]=crop+(fitY-crop)*smooth;
   }
   float radius(float time,float end){
-   springs[4].evaluate(time,sourceRadius-end,0,radiusOffset,radiusVelocity,0);
+   if(samples==null||!samples.evaluate(time,4,sourceRadius-end,radiusOffset,radiusVelocity,0))
+    springs[4].evaluate(time,sourceRadius-end,0,radiusOffset,radiusVelocity,0);
    return Math.max(0,end+radiusOffset[0]);
   }
   void retarget(float[] box,float x,float y){
@@ -118,7 +210,9 @@ final class ArrivalMotion {
   DesktopFrame follow(float elapsed){
    float[] v=new float[4],d=new float[4];
    for(int i=0;i<4;i++){
-    springs[i].evaluate(elapsed,initial[i]-destination[i],speed[i]*timeScale,v,d,i);
+    float offset=initial[i]-destination[i];
+    if(samples==null||speed[i]!=0f||!samples.evaluate(elapsed,i,offset,v,d,i))
+     springs[i].evaluate(elapsed,offset,speed[i]*timeScale,v,d,i);
     v[i]+=destination[i];d[i]/=timeScale;
    }
    float size=v[2],ratio=v[3],sizeSpeed=d[2],ratioSpeed=d[3];
@@ -157,7 +251,7 @@ final class ArrivalMotion {
   return freshSide?SideEntranceMotion.localTime(raw,mode):MotionSpec.entranceFraction(raw,scene,position);
  }
  static CardMotion.Pose frame(CardMotion.Pose from,CardMotion.Pose to,float local,MotionSpec.Scene scene){
-  float fraction=scene==MotionSpec.Scene.SIDE_ADD||scene==MotionSpec.Scene.PICKER_SLIDE?SideEntranceMotion.spring(local):
+  float fraction=scene==MotionSpec.Scene.SIDE_ADD?SideEntranceMotion.spring(local):
    scene==MotionSpec.Scene.MULTI_WINDOW?MotionSpec.geometry(local):EntranceMotion.fraction(local,0);
   return CardMotion.between(from,to,fraction);
  }

@@ -26,28 +26,21 @@ import java.util.concurrent.Executor;
 /** Owns identity state for the workbench. The activity is only the nested Host. */
 final class TaskIdentityController {
  interface Host {
-  ValueAnimator addAnimation();
   boolean backgrounded();
   boolean closing();
   Context context();
   CardMotion.Pose currentPose(WorkbenchSlot s);
-  WorkbenchSlot dragging();
   boolean initialized();
   void inputRole(WorkbenchSlot s,boolean isPrimary);
   boolean layoutPosted();
   PackageManager packageManager();
   String packageName();
-  WorkbenchSlot pendingEntrance();
-  boolean poseHeld();
-  boolean recovering();
   Resources resources();
   void scheduleLayout();
   void scheduleLayoutEvidence(String reason);
-  boolean screenArrival();
   CanvasStage stage();
   boolean stopped();
   void submitMotionFit(SurfaceControl.Transaction fit);
-  boolean switching();
   void syncSurface(WorkbenchSlot s);
   Rect taskBuffer(WorkbenchSlot slot);
   void updateRenderBounds(WorkbenchSlot s);
@@ -59,9 +52,10 @@ final class TaskIdentityController {
  final Handler handler;
  final CanvasBinding rom;
  final LiveContentPump pump;
+ final InteractionArbiter arbiter;
  final Host host;
- TaskIdentityController(Host host,WorkbenchSession session,Handler handler,CanvasBinding rom,LiveContentPump pump){
-  this.host=host;this.session=session;this.handler=handler;this.rom=rom;this.pump=pump;
+ TaskIdentityController(Host host,WorkbenchSession session,Handler handler,CanvasBinding rom,LiveContentPump pump,InteractionArbiter arbiter){
+  this.host=host;this.session=session;this.handler=handler;this.rom=rom;this.pump=pump;this.arbiter=arbiter;
  }
 
  private static final String TAG="WindowDeck";
@@ -84,9 +78,10 @@ final class TaskIdentityController {
  static final class RotationRun {
   final WorkbenchSlot slot;final int task,axis,turn,layer,width,height;
   int generation,lastLoggedStep=-1;
+  long layoutSettledAt=-1;
   NativeTaskRotation nativeMotion;ValueAnimator animator;
   float fraction;boolean changingLayout,started,probing,commitLogged;
-  RotationRun(WorkbenchSlot s,int next,int layer){this.slot=s;task=s.taskId;axis=next;turn=next==2?1:-1;this.layer=layer;width=s.renderBounds.width();height=s.renderBounds.height();}
+  RotationRun(WorkbenchSlot s,int next,int turn,int layer){this.slot=s;task=s.taskId;axis=next;this.turn=turn;this.layer=layer;width=s.renderBounds.width();height=s.renderBounds.height();}
  }
 
  static final class ResolvedRotation {
@@ -121,7 +116,15 @@ final class TaskIdentityController {
   return null;
  }
  WorkbenchSlot validateSourceTask(int id,int user) throws Exception {
-   ActivityManager.RunningTaskInfo task=runningTask(id);
+   return validateSourceTask(id,user,-1,false);
+ }
+ WorkbenchSlot validateSourceTask(int id,int user,int sourceRotation,boolean portraitBridge) throws Exception {
+   return validateSourceTask(runningTask(id),id,user,sourceRotation,portraitBridge);
+ }
+ WorkbenchSlot validateSourceTask(ActivityManager.RunningTaskInfo task,int user) throws Exception {
+   return validateSourceTask(task,task==null?-1:task.taskId,user,-1,false);
+ }
+ private WorkbenchSlot validateSourceTask(ActivityManager.RunningTaskInfo task,int id,int user,int sourceRotation,boolean portraitBridge) throws Exception {
    int taskUser=task==null?-1:task.getClass().getField("userId").getInt(task);
    if(task==null||taskUser!=user||taskUser<0||task.baseActivity==null)throw new IllegalArgumentException("任务身份或用户不匹配");
    RotationIdentity identity=readIdentity(task);
@@ -141,14 +144,51 @@ final class TaskIdentityController {
     if(chosen!=null)fresh.activeComponent=chosen;
     fresh.orientationAxis=resolved.manifestAxis;
    }
+   fresh.taskOrientation.bind(id,resolved.identity,resolved.manifestAxis);
+   fresh.immersiveOrientation.bind(id,resolved.identity.rotationClass,"youtube_dynamic_compat".equals(fresh.taskOrientation.eligibility()));
+   Rect bounds=taskBounds(task);
+   int taskRot=taskRotation(task),configOrientation=taskConfigOrientation(task);
+   if(OrientationPolicy.runtimeLandscapeSource(portraitBridge,sourceRotation,taskRot,configOrientation,
+     bounds==null?0:bounds.width(),bounds==null?0:bounds.height())){
+    fresh.taskOrientation.seedIngressLandscape(id,sourceRotation,taskRot);
+    fresh.orientationAxis=fresh.taskOrientation.axis();
+    Log.i(TAG,"source_runtime_landscape slot="+fresh.id+" task="+id+" source_rotation="+sourceRotation+" task_rotation="+taskRot+" config_orientation="+configOrientation+" bounds="+bounds+" manifest_axis="+resolved.manifestAxis+" axis="+fresh.orientationAxis);
+   }
    if(resolved.identity.unavailable!=null)Log.i(TAG,"slot="+fresh.id+" task="+id+" "+resolved.identity.record());
    return fresh;
+ }
+ boolean syncExistingSourceDirection(WorkbenchSlot slot,ActivityManager.RunningTaskInfo source,int sourceRotation,boolean portraitBridge){
+  if(slot==null||source==null||source.taskId<0)return false;
+  int id=slot.taskId>=0?slot.taskId:source.taskId;
+  RotationIdentity identity=readIdentity(source);
+  ResolvedRotation resolved=identity.rotationClass==null?new ResolvedRotation(identity,0):resolveRotation(identity);
+  if(slot.taskOrientation.needsRebind(id,resolved.identity)){
+   slot.taskOrientation.bind(id,resolved.identity,resolved.manifestAxis);
+   slot.immersiveOrientation.bind(id,resolved.identity.rotationClass,"youtube_dynamic_compat".equals(slot.taskOrientation.eligibility()));
+   slot.activeComponent=resolved.identity.rotationClass==null?null:ComponentName.unflattenFromString(resolved.identity.rotationClass);
+  }
+  Rect bounds=taskBounds(source);
+  int boundsW=bounds==null?0:bounds.width(),boundsH=bounds==null?0:bounds.height();
+  int taskRot=taskRotation(source),configOrientation=taskConfigOrientation(source);
+  if(OrientationPolicy.runtimeLandscapeSource(portraitBridge,sourceRotation,taskRot,configOrientation,boundsW,boundsH)){
+   if(slot.taskOrientation.seedIngressLandscape(id,sourceRotation,taskRot))
+    Log.i(TAG,"existing_runtime_landscape slot="+slot.id+" task="+id+" source_rotation="+sourceRotation+" task_rotation="+taskRot+" config_orientation="+configOrientation+" bounds="+bounds+" manifest_axis="+resolved.manifestAxis);
+  }else if(boundsW>1&&boundsH>boundsW&&resolved.manifestAxis!=2){
+   slot.taskOrientation.clearFullscreenLandscape(id);
+  }
+  updateDirectionEnvironment(slot);
+  int nextAxis=slot.taskOrientation.axis();
+  if(slot.orientationAxis==nextAxis)return false;
+  slot.orientationAxis=nextAxis;slot.fittedPose=null;slot.landscapeRectCorrectedTask=-1;
+  host.updateRenderBounds(slot);
+  return true;
  }
  void onTaskOrientationRequested(int task,int requested){
   if(host.closing())return;
   for(WorkbenchSlot s:session.slots)if(!s.released&&s.taskId==task){
    applyRotationIdentity(s,task,null,true);
    if(s.taskOrientation.request(task,requested)){
+    s.landscapeRectCorrectedTask=-1;
     Log.i(TAG,"task_orientation_requested slot="+s.id+" task="+task+" requested="+requested+" axis="+s.taskOrientation.axis()+" "+s.taskOrientation.record());
     applyTaskDirections();
    }
@@ -245,31 +285,54 @@ final class TaskIdentityController {
  void applyTaskDirections(){
   handler.removeCallbacks(applyDirections);directionPosted=false;if(host.closing()||host.stopped()||host.backgrounded()||!host.initialized())return;
   // Keep the latest request while a transition owns geometry and input.
-  if(taskRotationRun!=null||host.pendingEntrance()!=null||host.screenArrival()||host.poseHeld()||host.recovering()||host.switching()||host.addAnimation()!=null||host.dragging()!=null){
+  if(arbiter.anyActive(InteractionArbiter.ROTATION_BLOCKERS)){
    directionPosted=true;handler.postDelayed(applyDirections,50);return;
   }
   boolean changed=false;
-  for(WorkbenchSlot s:session.slots)if(!s.released){updateDirectionEnvironment(s);int next=s.taskOrientation.axis();if(s.orientationAxis!=next){if(beginTaskRotation(s,next))return;s.orientationAxis=next;s.fittedPose=null;changed=true;}}
+  android.util.DisplayMetrics dm=host.resources().getDisplayMetrics();
+  for(WorkbenchSlot s:session.slots)if(!s.released){
+   updateDirectionEnvironment(s);
+   int next=s.taskOrientation.axis();
+   if(s.orientationAxis!=next){
+    if(beginTaskRotation(s,next))return;
+    int oldAxis=s.orientationAxis,oldW=s.renderBounds.width(),oldH=s.renderBounds.height(),oldFittedAxis=s.fittedAxis;
+    CardMotion.Pose oldPose=s.fittedPose;
+    s.orientationAxis=next;
+    host.updateRenderBounds(s);
+    if(OrientationPolicy.preservesCommittedPose(oldAxis,next,oldW,oldH,s.renderBounds.width(),s.renderBounds.height(),dm.widthPixels,dm.heightPixels)){
+     s.fittedPose=oldPose;
+     if(oldPose!=null&&oldFittedAxis==oldAxis)s.fittedAxis=next;
+    }else{
+     s.fittedPose=null;
+     changed=true;
+    }
+   }
+  }
   if(changed)host.scheduleLayout();else host.scheduleLayoutEvidence("task_orientation");
  }
  boolean beginTaskRotation(WorkbenchSlot s,int axis){
+  if(s.released||s.taskId<0||s.card==null||s.surface==null||!s.embedded)return false;
   android.util.DisplayMetrics dm=host.resources().getDisplayMetrics();
+  int shortEdge=Math.max(1,Math.min(dm.widthPixels,dm.heightPixels)),longEdge=Math.max(1,Math.max(dm.widthPixels,dm.heightPixels));
   int visual=OrientationPolicy.committedAxis(s.orientationAxis,s.renderBounds.width(),s.renderBounds.height(),dm.widthPixels,dm.heightPixels);
-  // Axis 0 is still an unknown request. The committed plate only supplies the start pose.
-  if((visual!=1&&visual!=2)||(axis!=1&&axis!=2)||visual==axis||s.surface==null||!s.embedded)return false;
-  CardMotion.Pose from=host.currentPose(s);if(from==null)return false;
+  int targetVisual=OrientationPolicy.targetCommittedAxis(axis,shortEdge,longEdge,dm.widthPixels,dm.heightPixels);
+  // Axis 0 is still an unknown request. The committed plate and target bounds decide whether a quarter turn occurs.
+  if((visual!=1&&visual!=2)||(targetVisual!=1&&targetVisual!=2)||visual==targetVisual)return false;
   try{
    SurfaceControl leash=(SurfaceControl)rom.taskLeash.get(s.surface);
-   int layer=LiveTaskContent.layerId(leash);if(layer<0)return false;
-   int plateW=s.surface.getWidth(),plateH=s.surface.getHeight();if(plateW<2||plateH<2)return false;
+   int layer=LiveTaskContent.layerId(leash);
+   if(layer<0){Log.i(TAG,"task_rotation_skipped task="+s.taskId+" reason=leash_unavailable");return false;}
+   int plateW=s.surface.getWidth(),plateH=s.surface.getHeight();
+   if(plateW<2||plateH<2){Log.i(TAG,"task_rotation_skipped task="+s.taskId+" reason=plate_unmeasured");return false;}
+   if(rotationTransactions!=null&&!rotationTransactions.available())rotationTransactions.connect();
    if(rotationTransactions==null||!rotationTransactions.available()){
     Log.w(TAG,"task_rotation_unavailable task="+s.taskId+" reason=permitted_submitter_missing");return false;
    }
-   RotationRun run=new RotationRun(s,axis,layer);
+   RotationRun run=new RotationRun(s,axis,targetVisual==2?1:-1,layer);
    run.generation=++rotationGeneration;
    taskRotationRun=run;
    for(int i=0;i<session.slots.size();i++)host.inputRole(session.slots.get(i),i==session.primary);
-   Log.i(TAG,"task_rotation_prepare task="+run.task+" from_axis="+s.orientationAxis+" visual_axis="+visual+" to_axis="+axis+" layer="+layer+" generation="+run.generation);
+   Log.i(TAG,"task_rotation_prepare task="+run.task+" from_axis="+s.orientationAxis+" visual_axis="+visual+" to_axis="+axis+" target_visual="+targetVisual+" layer="+layer+" generation="+run.generation);
 
    // The app may have reconfigured before this callback. Capturing now and
    // showing that frame later would cover the new player with an old page.
@@ -300,6 +363,13 @@ final class TaskIdentityController {
   if(!rotationCurrent(run)){if(taskRotationRun==run)finishTaskRotation(run,"invalidated");return;}
   if(host.layoutPosted()||host.stage().isLayoutRequested()||run.slot.surface.isLayoutRequested()){host.stage().postOnAnimation(()->startTaskRotation(run));return;}
   WorkbenchSlot s=run.slot;
+  long now=SystemClock.uptimeMillis();
+  if(run.layoutSettledAt<0)run.layoutSettledAt=now;
+  boolean bufferMatched=s.renderBounds.equals(host.taskBuffer(s));
+  long waitedMs=now-run.layoutSettledAt;
+  if(RotationMotion.awaitTargetBuffer(bufferMatched,waitedMs)){
+   host.stage().postOnAnimation(()->startTaskRotation(run));return;
+  }
   ensureRotationMotion(run);
   long duration=run.nativeMotion.duration;
   ValueAnimator animator=ValueAnimator.ofFloat(0,1);run.animator=animator;run.started=true;animator.setDuration(duration);
@@ -316,7 +386,7 @@ final class TaskIdentityController {
    catch(Throwable e){Log.w(TAG,"task_rotation_frame_failed",e);finishTaskRotation(run,"fit_failed");}
   });
   animator.addListener(new AnimatorListenerAdapter(){public void onAnimationEnd(Animator a){if(taskRotationRun==run&&run.animator==a){run.fraction=1;commitTaskRotation(run);}}});
-  Log.i(TAG,"task_rotation_start task="+run.task+" generation="+run.generation+" duration_ms="+duration+" animation="+run.nativeMotion.source+" exit=none reason=no_prechange_frame");animator.start();
+  Log.i(TAG,"task_rotation_start task="+run.task+" generation="+run.generation+" duration_ms="+duration+" animation="+run.nativeMotion.source+" buffer_matched="+bufferMatched+" buffer_wait_ms="+waitedMs+" exit=none reason=no_prechange_frame");animator.start();
  }
  void commitTaskRotation(RotationRun run){
   if(!rotationCurrent(run)){if(taskRotationRun==run)finishTaskRotation(run,"invalidated");return;}
@@ -359,5 +429,21 @@ final class TaskIdentityController {
  static int taskRotation(ActivityManager.RunningTaskInfo info){
   try{Object config=info.getClass().getMethod("getConfiguration").invoke(info);Object window=config.getClass().getField("windowConfiguration").get(config);return (Integer)window.getClass().getMethod("getRotation").invoke(window);}
   catch(Throwable ignored){return -1;}
+ }
+ static Rect taskBounds(ActivityManager.RunningTaskInfo info){
+  if(info==null)return null;
+  try{
+   Object config=info.getClass().getField("configuration").get(info);
+   Object wc=config.getClass().getField("windowConfiguration").get(config);
+   Rect bounds=(Rect)wc.getClass().getMethod("getBounds").invoke(wc);
+   return bounds!=null&&bounds.width()>1&&bounds.height()>1?new Rect(bounds):null;
+  }catch(Throwable ignored){return null;}
+ }
+ static int taskConfigOrientation(ActivityManager.RunningTaskInfo info){
+  if(info==null)return 0;
+  try{
+   Configuration config=(Configuration)info.getClass().getField("configuration").get(info);
+   return config==null?0:config.orientation;
+  }catch(Throwable ignored){return 0;}
  }
 }

@@ -20,14 +20,18 @@ import de.robv.android.xposed.XposedHelpers;
  * The task stays embedded until the destination-sized host frame commits. */
 final class FullscreenRotationBridge {
  interface Listener { void complete(FullscreenRotationBridge bridge,boolean ready,String reason); }
+ private static final long CUT_WAIT_MS=400;
  private final Activity activity;
  private final Handler main,worker;
  private final int task,width,height,orientation;
  private final Listener listener;
  private final long started=SystemClock.uptimeMillis();
+ private final RotationCutGate gate=new RotationCutGate();
  private final Runnable timeout=()->finish(false,"timeout");
+ private final Runnable cutTimeout=this::onCutTimeout;
  private volatile boolean closed;
  private boolean sourceCommitted,targetPending,finished;
+ private long targetCommittedAt;
  private android.os.IBinder cutLease;
  private Bitmap bitmap;
  private Picture picture;
@@ -67,9 +71,10 @@ final class FullscreenRotationBridge {
     try{FullscreenRotationCut.arm(activity,activity.getTaskId(),lease->{
      if(closed||finished){FullscreenRotationCut.release(lease);return;}
      cutLease=lease;
+     gate.onArmResult(lease!=null);
      Log.i("WindowDeck","fullscreen_rotation_cut_request task="+task+" armed="+(lease!=null));
      requestOrientation();
-    });}catch(Throwable e){Log.w("WindowDeck","fullscreen_rotation_cut_request_failed task="+task,e);requestOrientation();}
+    },this::onCutEvent);}catch(Throwable e){gate.onArmResult(false);Log.w("WindowDeck","fullscreen_rotation_cut_request_failed task="+task,e);requestOrientation();}
    }));
    picture.invalidate();
   }catch(Throwable e){Log.w("WindowDeck","fullscreen_rotation_attach_failed task="+task,e);finish(false,"attach_failed");}
@@ -85,24 +90,48 @@ final class FullscreenRotationBridge {
   return rotation==1||rotation==3;
  }
  private void requestTargetFrame(){
-  if(closed||finished||!sourceCommitted||targetPending||!destinationReady())return;
+  if(closed||finished||!sourceCommitted||targetPending||gate.targetCommitted()||!destinationReady())return;
   targetPending=true;
   picture.getViewTreeObserver().registerFrameCommitCallback(()->main.post(()->{
    if(closed||finished)return;
    targetPending=false;
-   if(destinationReady())finish(true,"frame_committed");else requestTargetFrame();
+   if(!destinationReady()){requestTargetFrame();return;}
+   RotationCutGate.Action action=gate.onTargetCommitted();
+   if(action==RotationCutGate.Action.WAIT_CUT){
+    targetCommittedAt=SystemClock.uptimeMillis();
+    main.postDelayed(cutTimeout,CUT_WAIT_MS);
+    Log.i("WindowDeck","fullscreen_rotation_cut_wait task="+task+" wait_ms="+CUT_WAIT_MS+" elapsed_ms="+(targetCommittedAt-started));
+   }else if(action==RotationCutGate.Action.COMPLETE){
+    finish(true,gate.completionReason());
+   }
   }));
   picture.invalidate();
  }
+ private void onCutEvent(String event){
+  if(closed||finished)return;
+  long waited=targetCommittedAt==0?0:SystemClock.uptimeMillis()-targetCommittedAt;
+  Log.i("WindowDeck","fullscreen_rotation_cut_event task="+task+" event="+event+" waited_ms="+waited);
+  if(gate.onCutEvent(event)==RotationCutGate.Action.COMPLETE){
+   main.removeCallbacks(cutTimeout);
+   finish(true,gate.completionReason());
+  }
+ }
+ private void onCutTimeout(){
+  if(closed||finished)return;
+  if(gate.onCutTimeout()==RotationCutGate.Action.COMPLETE){
+   Log.w("WindowDeck","fullscreen_rotation_cut_wait_timeout task="+task+" waited_ms="+(SystemClock.uptimeMillis()-targetCommittedAt));
+   finish(true,gate.completionReason());
+  }
+ }
  private void finish(boolean ready,String reason){
   if(closed||finished)return;
-  finished=true;main.removeCallbacks(timeout);releaseCut();
+  finished=true;gate.cancel();main.removeCallbacks(timeout);main.removeCallbacks(cutTimeout);releaseCut();
   Log.i("WindowDeck","fullscreen_rotation_result task="+task+" result="+(ready?"frame_committed":"degraded")+" reason="+reason+" elapsed_ms="+(SystemClock.uptimeMillis()-started));
   listener.complete(this,ready,reason);
  }
  void close(){
   if(closed)return;
-  closed=true;main.removeCallbacks(timeout);releaseCut();
+  closed=true;gate.cancel();main.removeCallbacks(timeout);main.removeCallbacks(cutTimeout);releaseCut();
   if(picture!=null&&picture.getParent() instanceof ViewGroup)((ViewGroup)picture.getParent()).removeView(picture);
   if(bitmap!=null){bitmap.recycle();bitmap=null;}
  }

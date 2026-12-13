@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.os.Bundle;
-import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -18,20 +17,12 @@ final class DiagnosticsSettings {
  private final Activity activity;
  private String pending;
 
- DiagnosticsSettings(Activity activity,LinearLayout card,Bundle state){
+ DiagnosticsSettings(Activity activity,Bundle state){
   this.activity=activity;
   pending=state==null?null:state.getString(PENDING);
-  SettingsRow start=SettingsRow.action(activity,SettingsGlyph.RESUME,SettingsTheme.blue(activity),
-    "开始诊断","采集两分钟内的交接、主侧交换和桌面启动事件",null);
-  start.view.setOnClickListener(view->start());
-  card.addView(start.view);
-  SettingsRow stop=SettingsRow.action(activity,SettingsGlyph.NEW,SettingsTheme.green(activity),
-    "结束并导出","预览 Launcher 和工作台宿主的事件及版本",null);
-  stop.view.setOnClickListener(view->preview());
-  card.addView(stop.view);
  }
  void save(Bundle state){if(pending!=null)state.putString(PENDING,pending);}
- private void start(){
+ void start(){
   Bundle current=HandoffDiagnostics.call(activity,HandoffDiagnostics.STATUS,null);
   if(current!=null&&current.getBoolean(HandoffDiagnostics.RUNNING)){
    show("诊断正在采集");return;
@@ -42,7 +33,7 @@ final class DiagnosticsSettings {
    show("诊断已开始，请在两分钟内复现");
   }else show("未能开始诊断");
  }
- private void preview(){
+ void preview(){
   Bundle result=HandoffDiagnostics.call(activity,HandoffDiagnostics.STOP,null);
   String report=result==null?null:result.getString(HandoffDiagnostics.REPORT);
   if(report==null){show("未能读取诊断记录");return;}

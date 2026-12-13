@@ -39,7 +39,7 @@ final class SwipeSourceFrame {
   */
  int openGeneration() {
   int token=++generation;
-  HandoffCover.recycle(frame);
+  HandoffCapture.recycle(frame);
   frame=null;
   task=-1;
   return token;
@@ -49,7 +49,7 @@ final class SwipeSourceFrame {
  void endGesture() {
   motion.reset();
   generation++;
-  HandoffCover.recycle(frame);
+  HandoffCapture.recycle(frame);
   frame=null;
   task=-1;
  }
@@ -61,15 +61,15 @@ final class SwipeSourceFrame {
  void schedule(View panel,Object swipe,int sourceTask,int token) {
   final long captureStarted=SystemClock.uptimeMillis();
   new Thread(()->{
-   Bitmap shot=HandoffCover.captureTask(sourceTask);
+   Bitmap shot=HandoffCapture.captureTask(sourceTask);
    panel.post(()->{
     if(generation!=token||CandidateProbe.runningTask(swipe)!=sourceTask) {
-     HandoffCover.recycle(shot);
+     HandoffCapture.recycle(shot);
      return;
     }
-    if(!HandoffCover.taskFrame(shot)) {
+    if(!HandoffCapture.taskFrame(shot)) {
      Log.w(TAG,"swipe_source_snapshot_unavailable task="+sourceTask+" ms="+(SystemClock.uptimeMillis()-captureStarted));
-     HandoffCover.recycle(shot);
+     HandoffCapture.recycle(shot);
      return;
     }
     frame=shot;
@@ -228,16 +228,16 @@ final class SwipeSourceFrame {
     HandoffCover current=cover[0];
     if(current==null||current.isClosed()) {
      Log.i(TAG,"swipe_release_pixels_discarded task="+source.task+" layer="+source.layer+" reason=cover_closed ms="+(SystemClock.uptimeMillis()-began));
-     HandoffCover.recycle(shot);return;
+     HandoffCapture.recycle(shot);return;
     }
     try {
      if(XposedHelpers.callMethod(manager,RomSymbols.TASK_ANIM_CONTROLLER)!=controller) {
-      HandoffCover.recycle(shot);
+      HandoffCapture.recycle(shot);
       current.close("release_capture_superseded");
       return;
      }
     } catch(Throwable e) {
-     HandoffCover.recycle(shot);
+     HandoffCapture.recycle(shot);
      current.close("release_capture_identity_failed");
      return;
     }

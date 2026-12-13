@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<issues format="6" by="lint 9.4.1" type="baseline" client="gradle" version="9.4.1">
+    <!-- Existing C17 host reflection. Keep release lint enabled for other findings. -->
+    <issue id="BlockedPrivateApi" message="Reflective access to mBackgroundControl is forbidden when targeting API 35 and above">
+        <location file="src/io/github/xitc/windowdeck/PortraitPoseController.java" line="406"/>
+    </issue>
+    <issue id="BlockedPrivateApi" message="Reflective access to clearSurfaceViewPort is forbidden when targeting API 35 and above">
+        <location file="src/io/github/xitc/windowdeck/SurfaceApertureHook.java" line="19"/>
+    </issue>
+    <issue id="BlockedPrivateApi" message="Reflective access to mDisableBackgroundLayer is forbidden when targeting API 35 and above">
+        <location file="src/io/github/xitc/windowdeck/TaskSurfaceRenderer.java" line="396"/>
+    </issue>
+    <issue id="BlockedPrivateApi" message="Reflective access to mBackgroundControl is forbidden when targeting API 35 and above">
+        <location file="src/io/github/xitc/windowdeck/TaskSurfaceRenderer.java" line="601"/>
+    </issue>
+</issues>

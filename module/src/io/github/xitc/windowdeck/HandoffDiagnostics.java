@@ -26,6 +26,8 @@ final class HandoffDiagnostics {
  static final String ID="windowdeck_diag_id", RELEASED="windowdeck_diag_released";
  static final String EVENT="diagnostic_event", START="diagnostic_start", STATUS="diagnostic_status", STOP="diagnostic_stop";
  static final String REPORT="report", RUNNING="running", PROBE_RESULT="diagnostic_probe_result";
+ static final String LIVE_PROBE_START="live_probe_start", LIVE_PROBE_READ="live_probe_read";
+ static final String LIVE_LAUNCHER="live_launcher", LIVE_CANVAS="live_canvas";
  private static final String PROBE_ACTION=BuildIdentity.APPLICATION_ID+".DIAGNOSTIC_VERSION";
  private static final String PROBE="probe";
  private static final long CAPTURE_MS=120_000;
@@ -119,8 +121,9 @@ final class HandoffDiagnostics {
   if(probe==null)return;
   BroadcastOptions options=BroadcastOptions.makeBasic();
   options.setShareIdentityEnabled(true);
+  options.setDeferralPolicy(BroadcastOptions.DEFERRAL_POLICY_NONE);
   for(String pkg:new String[]{"com.android.launcher","com.oplus.pscanvas"}){
-   Intent request=new Intent(PROBE_ACTION).setPackage(pkg).putExtra(PROBE,probe);
+   Intent request=new Intent(PROBE_ACTION).addFlags(Intent.FLAG_RECEIVER_FOREGROUND|Intent.FLAG_RECEIVER_REGISTERED_ONLY).setPackage(pkg).putExtra(PROBE,probe);
    try{context.sendBroadcast(request,null,options.toBundle());}catch(SecurityException ignored){}
   }
  }
@@ -161,6 +164,8 @@ final class HandoffDiagnostics {
   }
   private final ArrayDeque<Line> recent=new ArrayDeque<>(),captured=new ArrayDeque<>();
   private final Map<String,String> probes=new HashMap<>();
+  private final Map<String,String> liveProbes=new HashMap<>();
+  private String liveProbeToken;
   private long started,startedClock,deadline;
   private String probe;
   private int dropped;
@@ -171,6 +176,18 @@ final class HandoffDiagnostics {
     started=SystemClock.uptimeMillis();startedClock=now;deadline=now+CAPTURE_MS;
     probe=UUID.randomUUID().toString();
    }else if(STOP.equals(method))deadline=Math.min(now,deadline);
+   else if(LIVE_PROBE_START.equals(method)){
+    liveProbes.clear();
+    liveProbeToken="live-"+UUID.randomUUID();
+    Bundle out=new Bundle();
+    out.putString(PROBE,liveProbeToken);
+    return out;
+   }else if(LIVE_PROBE_READ.equals(method)){
+    Bundle out=new Bundle();
+    if(liveProbes.containsKey("Launcher"))out.putString(LIVE_LAUNCHER,liveProbes.get("Launcher"));
+    if(liveProbes.containsKey("工作台宿主"))out.putString(LIVE_CANVAS,liveProbes.get("工作台宿主"));
+    return out;
+   }
    Bundle status=new Bundle();
    status.putBoolean(RUNNING,now<deadline);
    if(START.equals(method))status.putString(PROBE,probe);
@@ -178,10 +195,18 @@ final class HandoffDiagnostics {
    return status;
   }
   synchronized void observe(String role,Bundle data){
-   if(data==null||probe==null||!probe.equals(data.getString(PROBE)))return;
-   long clock=data.getLong("clock");
+   if(data==null)return;
+   String token=data.getString(PROBE);
+   if(token==null)return;
    String version=data.getString("version"),commit=data.getString("commit");
-   if(inCapture(clock)&&buildValid(version,commit))probes.put(role,version+" · "+commit);
+   if(!buildValid(version,commit))return;
+   if(token.equals(liveProbeToken)){
+    liveProbes.put(role,version+" · "+commit);
+   }
+   if(probe!=null&&probe.equals(token)){
+    long clock=data.getLong("clock");
+    if(inCapture(clock))probes.put(role,version+" · "+commit);
+   }
   }
   synchronized void add(String role,Bundle data){
    if(data==null)return;

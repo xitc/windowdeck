@@ -2,7 +2,7 @@
 set -eu
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 sdk_path=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/opt/homebrew/share/android-commandlinetools}}
-build_tools="$sdk_path/build-tools/${BUILD_TOOLS_VERSION:-35.0.0}"
+build_tools="$sdk_path/build-tools/${BUILD_TOOLS_VERSION:-37.0.0}"
 if [ -n "${JAVA_HOME:-}" ]; then
  java_bin="$JAVA_HOME/bin"
 elif [ -x /opt/homebrew/opt/openjdk/bin/javac ]; then
@@ -61,12 +61,9 @@ esac
 scratch="$project_dir/build/scratch/$application_id"
 mkdir -p "$scratch"
 out=$(mktemp -d "$scratch/build.XXXXXXXX")
-mkdir -p "$out/classes" "$out/dex" "$out/gen"
-# Only the generated manifest varies; Java source and Xposed entry stay fixed.
-sed -e "s/ package=\"[^\"]*\"/ package=\"$application_id\"/" \
+# AGP uses the fixed namespace for classes and the selected application ID for packaging.
+sed -e 's/ package="[^"]*"//' \
     -e 's/${applicationId}/'"$application_id"'/g' "$manifest" > "$out/AndroidManifest.xml"
-"$build_tools/aapt2" compile --dir "$project_dir/module/res" -o "$out/resources.zip"
-"$build_tools/aapt2" link -o "$out/base.apk" -I "$sdk_path/platforms/android-35/android.jar" --manifest "$out/AndroidManifest.xml" --custom-package io.github.xitc.windowdeck --java "$out/gen" -A "$project_dir/module/assets" "$out/resources.zip"
 mkdir -p "$out/gen/io/github/xitc/windowdeck"
 build_info="$project_dir/module/assets/windowdeck/BUILD_INFO.json"
 commit=""
@@ -95,16 +92,23 @@ final class BuildIdentity {
  private BuildIdentity() {}
 }
 EOF
-find "$project_dir/module/src" "$out/gen" -name '*.java' > "$out/sources.list"
-"$java_bin/javac" --release 8 -Xlint:-options -classpath "$sdk_path/platforms/android-35/android.jar:$xposed_api" -d "$out/classes" @"$out/sources.list"
-"$java_bin/jar" cf "$out/classes.jar" -C "$out/classes" .
-"$build_tools/d8" --min-api 35 --lib "$sdk_path/platforms/android-35/android.jar" --classpath "$xposed_api" --output "$out/dex" "$out/classes.jar"
-cp "$out/base.apk" "$out/unsigned.apk"
-(cd "$out/dex" && zip -q "$out/unsigned.apk" classes.dex)
-"$build_tools/zipalign" -f -p 4 "$out/unsigned.apk" "$out/aligned.apk"
+gradle=${WINDOWDECK_GRADLE:-gradle}
+if ! command -v "$gradle" >/dev/null 2>&1; then
+ printf '%s\n' 'Set WINDOWDECK_GRADLE to Gradle 9.6.0 or put it on PATH.' >&2
+ exit 1
+fi
+ANDROID_HOME="$sdk_path" ANDROID_SDK_ROOT="$sdk_path" "$gradle" --no-daemon \
+ --project-dir "$project_dir/module" --project-cache-dir "$out/gradle-cache" \
+ "-Pkotlin.project.persistent.dir=$out/kotlin" \
+ "-PwindowdeckOutput=$out" "-PwindowdeckApplicationId=$application_id" \
+ "-PwindowdeckVersionCode=$code" "-PwindowdeckVersionName=$version" \
+ "-PwindowdeckXposedApi=$xposed_api" assembleRelease >&2
+"$build_tools/zipalign" -f -P 16 4 "$out/gradle/outputs/apk/release/windowdeck-release-unsigned.apk" "$out/aligned.apk"
 "$build_tools/apksigner" sign --ks "$key" --ks-key-alias windowdeck --ks-pass pass:android --key-pass pass:android --out "$out/windowdeck-v$version.apk" "$out/aligned.apk"
 certs=$("$build_tools/apksigner" verify --print-certs "$out/windowdeck-v$version.apk")
-actual=$(printf '%s\n' "$certs" | sed -n 's/^Signer #[0-9][0-9]* certificate SHA-256 digest: //p')
+actual=$(printf '%s\n' "$certs" | sed -n \
+ -e 's/^Signer #[0-9][0-9]* certificate SHA-256 digest: //p' \
+ -e 's/^V[0-9][0-9.]* Signer: certificate SHA-256 digest: //p' | sort -u)
 if [ "$actual" != "$expected" ]; then
  printf '%s\n' 'Signed APK certificate differs from the WindowDeck release certificate' >&2
  exit 1

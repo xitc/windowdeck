@@ -26,7 +26,7 @@ import java.util.function.Consumer;
 
 /** Native COUI popup owns motion and live material; styled local popup is the fallback. */
 final class MenuChrome {
- static final int FULLSCREEN=0,LAYOUT=1,REPLACE=2,CLOSE=3,KEYBOARD=4,PIN=5,UNPIN=6;
+ static final int FULLSCREEN=0,LAYOUT=1,REPLACE=2,CLOSE=3,KEYBOARD=4,PIN=5,UNPIN=6,SHORTCUT=7;
  private MenuChrome(){}
  private static int resource(Context c,String type,String name){
   return c.getResources().getIdentifier(name,type,"com.oplus.pscanvas");
@@ -162,9 +162,11 @@ final class MenuChrome {
   return (c.getResources().getConfiguration().uiMode&Configuration.UI_MODE_NIGHT_MASK)==Configuration.UI_MODE_NIGHT_YES;
  }
  static void background(View panel,boolean night){
-  int corner=contentCorner(panel.getContext());
+  background(panel,night,contentCorner(panel.getContext()),false);
+ }
+ static void background(View panel,boolean night,int corner,boolean dock){
   Ui.round(panel,corner);
-  FallbackMaterial material=new FallbackMaterial(panel,night,corner);
+  FallbackMaterial material=new FallbackMaterial(panel,night,corner,dock);
   material.opaque();panel.addOnAttachStateChangeListener(material);
   if(panel.isAttachedToWindow())material.onViewAttachedToWindow(panel);
  }
@@ -212,7 +214,7 @@ final class MenuChrome {
   row.setOnClickListener(click);
  }
  private static Drawable glyph(Context c,int kind,int color,boolean topBottom){
-  if(kind==KEYBOARD||kind==PIN||kind==UNPIN)return new Glyph(kind,color);
+  if(kind==KEYBOARD||kind==PIN||kind==UNPIN||kind==SHORTCUT)return new Glyph(kind,color);
   String name=kind==FULLSCREEN?"full_button_bg":kind==REPLACE?"app_list_button_bg":kind==CLOSE?"close_button_bg":
    topBottom?"split_screen_switch_orientation_horizontal":"split_screen_switch_orientation_vertical";
   Drawable icon=drawable(c,name);
@@ -226,6 +228,7 @@ final class MenuChrome {
   private final View panel;
   private final boolean night;
   private final int corner,color;
+  private final boolean dock;
   private WindowManager wm;
   private Object manager;
   private Class<?> managerClass;
@@ -236,10 +239,11 @@ final class MenuChrome {
   private final ContentObserver observer=new ContentObserver(new Handler(Looper.getMainLooper())){
    @Override public void onChange(boolean selfChange){update(true);}
   };
-  FallbackMaterial(View panel,boolean night,int corner){
+  FallbackMaterial(View panel,boolean night,int corner,boolean dock){
+   this.dock=dock;
    this.panel=panel;this.night=night;this.corner=corner;
    blurListener=enabled->{panel.post(refresh);};
-   color=hostColor(panel.getContext(),night?"coui_list_dialog_background_color_no_blur_night":"coui_list_dialog_background_color_no_blur_light",
+   color=dock?(night?0xff333333:0xfffbfbfb):hostColor(panel.getContext(),night?"coui_list_dialog_background_color_no_blur_night":"coui_list_dialog_background_color_no_blur_light",
     night?ControlBarMetrics.MENU_FALLBACK_NIGHT:ControlBarMetrics.MENU_FALLBACK);
   }
   private void opaque(){
@@ -282,14 +286,19 @@ final class MenuChrome {
       night?ControlBarMetrics.BLEND_DARK:ControlBarMetrics.BLEND_LIGHT));
      float[] mix=ControlBarMetrics.rgba(hostColor(c,night?"coui_popup_list_mix_blur_dark":"coui_popup_list_mix_blur_light",
       night?ControlBarMetrics.MIX_DARK:ControlBarMetrics.MIX_LIGHT));
-     paramCls.getMethod("setMaterialParams",int.class,float[].class,float[].class).invoke(param,ControlBarMetrics.MENU_BLEND_MODE,blend,mix);
+     if(dock){
+      float rgb=night?200f/255:.6f;
+      blend=new float[4];
+      mix=new float[]{rgb,rgb,rgb,night?.15f:.3f};
+     }
+     paramCls.getMethod("setMaterialParams",int.class,float[].class,float[].class).invoke(param,dock?1:ControlBarMetrics.MENU_BLEND_MODE,blend,mix);
      mgrCls.getMethod("setBlurParams",paramCls).invoke(mgr,param);
      mgrCls.getMethod("setCornerRadius",float.class).invoke(mgr,(float)corner);
      drawable.setAlpha(255);
      managerClass=mgrCls;manager=mgr;blurDrawable=drawable;
     }
-    managerClass.getMethod("setColor",int.class).invoke(manager,hostColor(panel.getContext(),"coui_list_dialog_background_color_above_blur",0));
-    managerClass.getMethod("setBlurRadius",int.class).invoke(manager,ControlBarMetrics.MENU_BLUR_RADIUS);
+    managerClass.getMethod("setColor",int.class).invoke(manager,dock?0:hostColor(panel.getContext(),"coui_list_dialog_background_color_above_blur",0));
+    managerClass.getMethod("setBlurRadius",int.class).invoke(manager,dock?800:ControlBarMetrics.MENU_BLUR_RADIUS);
     panel.setBackground(blurDrawable);
    }catch(Throwable e){disable();Log.w("WindowDeck","menu_blur_unavailable",e);}
   }
@@ -350,6 +359,15 @@ final class MenuChrome {
     canvas.drawRoundRect(2,5,22,19,2,2,paint);
     for(int y=9;y<=12;y+=3)for(int x=6;x<=18;x+=4)canvas.drawPoint(x,y,paint);
     canvas.drawLine(7,16,17,16,paint);
+   }else if(kind==SHORTCUT){
+    path.rewind();
+    path.moveTo(12,20.5f);path.lineTo(6.5f,20.5f);path.quadTo(3.5f,20.5f,3.5f,17.5f);
+    path.lineTo(3.5f,6.5f);path.quadTo(3.5f,3.5f,6.5f,3.5f);
+    path.lineTo(17.5f,3.5f);path.quadTo(20.5f,3.5f,20.5f,6.5f);path.lineTo(20.5f,12);
+    canvas.drawPath(path,paint);
+    canvas.drawLine(9,4.2f,9,19.8f,paint);
+    canvas.drawLine(17.5f,14.5f,17.5f,20.5f,paint);
+    canvas.drawLine(14.5f,17.5f,20.5f,17.5f,paint);
    }else{canvas.drawCircle(12,12,9.5f,paint);canvas.drawLine(8.3f,8.3f,15.7f,15.7f,paint);canvas.drawLine(15.7f,8.3f,8.3f,15.7f,paint);}
    canvas.restore();
   }

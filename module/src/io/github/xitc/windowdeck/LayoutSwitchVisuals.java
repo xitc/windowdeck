@@ -18,12 +18,17 @@ final class LayoutSwitchVisuals implements AutoCloseable {
  private final ArrayList<Bitmap> owned=new ArrayList<>();
  private final int oldMode;
  private final float oldExtent;
+ private final boolean blurEnabled;
  private SurfaceControl blur,parent;
  private Method setBlur,setCorner;
  private boolean blurUnavailable,closed;
- private int radius=LayoutSwitchMotion.BLUR_RADIUS;
+ private int radius;
  LayoutSwitchVisuals(CanvasStage stage,int oldMode,float oldExtent){
-  this.stage=stage;this.oldMode=oldMode;this.oldExtent=oldExtent;
+  this(stage,oldMode,oldExtent,true);
+ }
+ LayoutSwitchVisuals(CanvasStage stage,int oldMode,float oldExtent,boolean blurEnabled){
+  this.stage=stage;this.oldMode=oldMode;this.oldExtent=oldExtent;this.blurEnabled=blurEnabled;
+  this.radius=blurEnabled?LayoutSwitchMotion.BLUR_RADIUS:0;
   ghosts=new FrameLayout(stage.getContext());ghosts.setClipChildren(false);ghosts.setClipToPadding(false);
   ghosts.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
  }
@@ -54,10 +59,10 @@ final class LayoutSwitchVisuals implements AutoCloseable {
   float offset=LayoutSwitchMotion.offset(oldExtent,LayoutSwitchMotion.progress(time),false);
   ghosts.setTranslationX(oldMode==PaneLayout.LEFT_RIGHT?offset:0);
   ghosts.setTranslationY(oldMode==PaneLayout.TOP_BOTTOM?offset:0);
-  radius=LayoutSwitchMotion.blurRadius(time);
+  radius=blurEnabled?LayoutSwitchMotion.blurRadius(time):0;
  }
  void fitBlur(SurfaceControl.Transaction transaction,SurfaceControl plate,int width,int height,float corner){
-  if(closed||blurUnavailable||plate==null||!plate.isValid())return;
+  if(!blurEnabled||closed||blurUnavailable||plate==null||!plate.isValid())return;
   try{
    if(blur==null){
     if(radius==0)return;

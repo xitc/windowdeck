@@ -21,7 +21,7 @@ final class AppPicker {
  private static boolean loading;
  private static Runnable pendingBind;
  static void show(Activity activity,Set<String> excluded,Selection callback){
-  boolean settings=activity instanceof MainActivity;
+  boolean settings=WorkbenchLaunch.SETTINGS_ACTIVITY.equals(activity.getComponentName().getClassName());
   int surface=settings?SettingsTheme.cardColor(activity):Ui.CHROME;
   int card=settings?SettingsTheme.background(activity):Ui.CARD;
   int foreground=settings?SettingsTheme.text(activity):Ui.TEXT;
@@ -83,7 +83,7 @@ final class AppPicker {
    w.setLayout(width,(int)(activity.getResources().getDisplayMetrics().heightPixels*.72f));
   });
   refresh(activity,bind);
-  if(activity instanceof WorkbenchActivity)((WorkbenchActivity)activity).showWorkbenchDialog(dialog);else dialog.show();
+  dialog.show();
  }
  private static void refresh(Activity activity,Runnable bind){
   // Rescan on every open: clones are installed per user and appear or disappear

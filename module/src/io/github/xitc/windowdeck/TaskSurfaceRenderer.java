@@ -23,95 +23,53 @@ import java.lang.reflect.*;
 import java.util.*;
 import java.util.concurrent.Executor;
 
-/** Owns surfaces state for the workbench. The activity is only the nested Host. */
+/** Owns embedded surface geometry, leash fitting, and card presentation. Event routing lives in TaskEventRouter. */
 final class TaskSurfaceRenderer {
  interface Host {
-  void abandonEntrance(WorkbenchSlot slot);
-  void abortFullscreen(FullscreenController.FullscreenRun run,String reason,boolean finishHost);
-  ValueAnimator addAnimation();
   Button addCard();
-  ValueAnimator animation();
-  void applyRotationIdentity(WorkbenchSlot slot,int taskId,ActivityManager.RunningTaskInfo snapshot,boolean reread);
-  void applyTaskDirections();
   WorkbenchBackdrop backdrop();
   boolean backgrounded();
-  boolean beginDrag(WorkbenchSlot s);
   boolean closing();
-  void commitRotation(WorkbenchSlot slot,int taskId,RotationIdentity identity);
   Context context();
   boolean deferPortrait();
-  void ensureRotationMotion(TaskIdentityController.RotationRun run);
-  boolean entranceInputBlocked();
   void fail(Throwable e);
-  void finishDrag(WorkbenchSlot s,boolean commit);
-  boolean beginSideSort(WorkbenchSlot s);
-  void moveSideSort(float dx,float dy);
-  void releaseSideSort();
-  void dismissSideSortMenu();
-  boolean sideSortLifted(WorkbenchSlot s);
-  void finishTaskRotation(TaskIdentityController.RotationRun run,String result);
-  boolean focusPrimary(String reason);
-  FullscreenController.FullscreenRun fullscreenRun();
-  boolean gestureHandoff();
-  void handleTaskRootBack(WorkbenchSlot s,int task);
-  boolean handoffPresentation();
-  Runnable immersivePoll();
-  Intent intent();
   void layoutCaption();
-  int layoutMode();
-  LayoutSwitchVisuals layoutSwitchVisuals();
-  int mainWindowPercent();
-  void maybeAnimateAddedCard();
-  void onEmbeddedTaskVanished(WorkbenchSlot s,int task);
   PackageManager packageManager();
   WorkbenchSlot pendingEntrance();
-  int pendingHangFront();
+  WorkbenchSlot promotedPrimarySlot();
   boolean poseHeld();
   WorkbenchSlot poseSlot();
-  void promote(int index);
-  void publishState(int count);
-  void publishState(int count,int generation,int attempt);
-  void queueTaskDirections();
-  void raiseHangContainer();
-  RotationIdentity readIdentity(ActivityManager.RunningTaskInfo task);
-  boolean recovering();
-  void refreshIme();
-  void refreshStatus();
-  void removeSlot(WorkbenchSlot s);
-  void removeSlot(WorkbenchSlot s,boolean taskGone);
-  ReplacementController<WorkbenchSlot> replacements();
-  void requestCoverPose(WorkbenchSlot slot);
-  void recordResize(long elapsed);
-  void recordRotationSubmission(TaskIdentityController.RotationRun run);
   Resources resources();
-  int rotationSubmitGeneration();
-  WorkbenchSlot rotationSubmitSlot();
-  int rotationSubmitTask();
-  RotationTransactions.Host rotationTransactions();
-  void setPendingHangFront(int value);
   CanvasStage stage();
   int stableStageWidth();
   int stableStageHeight();
   TextView status();
   boolean stopped();
-  SwitchPreparation switchPreparation();
-  boolean switching();
-  int taskId();
-  TaskIdentityController.RotationRun taskRotationRun();
-  void updateDirectionEnvironment(WorkbenchSlot slot);
   boolean waitingForSourceRelease();
-  boolean writeFullscreenSideHidden(WorkbenchSlot s,SurfaceControl.Transaction t);
   boolean writeHeldPose(WorkbenchSlot s,SurfaceControl.Transaction t);
-  void runOnUiThread(Runnable action);
+  void bindCardGestures(WorkbenchSlot slot);
+  void bindTaskCallbacks(WorkbenchSlot slot) throws ReflectiveOperationException;
+  void onWindowStarted(WorkbenchSlot slot);
+  void onWindowCreateFailed(WorkbenchSlot slot);
+  void onSurfaceDestroyed(WorkbenchSlot slot);
+  void applyTaskDirections();
+  void ensureRotationMotion(TaskIdentityController.RotationRun run);
+  void recordRotationSubmission(TaskIdentityController.RotationRun run);
+  int rotationSubmitGeneration();
+  WorkbenchSlot rotationSubmitSlot();
+  int rotationSubmitTask();
+  RotationTransactions.Host rotationTransactions();
+  TaskIdentityController.RotationRun taskRotationRun();
   void scheduleLayout();
  }
 
  final WorkbenchSession session;
  final Handler handler;
  final CanvasBinding rom;
+ final InteractionArbiter arbiter;
  final Host host;
- TaskSurfaceRenderer(Host host,WorkbenchSession session,Handler handler,CanvasBinding rom){
-  this.host=host;this.session=session;this.handler=handler;this.rom=rom;
+ TaskSurfaceRenderer(Host host,WorkbenchSession session,Handler handler,CanvasBinding rom,InteractionArbiter arbiter){
+  this.host=host;this.session=session;this.handler=handler;this.rom=rom;this.arbiter=arbiter;
  }
 
  private static final String TAG="WindowDeck";
@@ -123,7 +81,11 @@ final class TaskSurfaceRenderer {
  ViewTreeObserver.OnPreDrawListener motionFitListener;
 
 
- int effectiveMode(){return host.layoutMode();}
+ int effectiveMode(){return session.layoutMode;}
+ boolean isPrimaryRole(WorkbenchSlot s){
+  WorkbenchSlot promoted=host.promotedPrimarySlot();
+  return promoted!=null?s==promoted:session.slots.indexOf(s)==session.primary;
+ }
  boolean rotatePrimaryIme(){return !host.closing()&&!host.stopped()&&!host.backgrounded()&&!session.slots.isEmpty()&&session.primary>=0&&session.primary<session.slots.size()&&!session.slots.get(session.primary).released&&rotatePresentation(session.slots.get(session.primary));}
  boolean rotatePresentation(WorkbenchSlot s){
   android.util.DisplayMetrics dm=host.resources().getDisplayMetrics();
@@ -139,13 +101,16 @@ final class TaskSurfaceRenderer {
  }
  int[][] allocation(){return PaneLayout.compute(host.stage().getWidth(),host.stage().getHeight(),session.slots.size(),session.primary,layoutGap(),sideWidth(),previewHeight(),effectiveMode());}
  CardLayout.Result cardGeometry(){
-  int[][] sizes=new int[session.slots.size()][2];
-  for(int i=0;i<session.slots.size();i++){
-   WorkbenchSlot s=session.slots.get(i);Rect base=s.baseRenderBounds.isEmpty()?s.renderBounds:s.baseRenderBounds;
+  return cardGeometryFor(session.slots,session.primary);
+ }
+ CardLayout.Result cardGeometryFor(List<WorkbenchSlot> slots,int primaryIndex){
+  int[][] sizes=new int[slots.size()][2];
+  for(int i=0;i<slots.size();i++){
+   WorkbenchSlot s=slots.get(i);Rect base=s.baseRenderBounds.isEmpty()?s.renderBounds:s.baseRenderBounds;
    sizes[i]=OrientationPolicy.presentationSize(base.width(),base.height(),rotatePresentation(s));
   }
-  CardLayout.Result result=CardLayout.compute(host.stage().getWidth(),host.stage().getHeight(),session.primary,layoutGap(),sideWidth(),previewHeight(),effectiveMode(),0,Ui.dp(host.context(),48),sizes);
-  return CardLayout.side(CardLayout.scaleMain(result,session.primary,host.stage().getWidth(),host.stage().getHeight(),layoutGap(),effectiveMode(),Ui.dp(host.context(),48),host.mainWindowPercent()),host.stage().getWidth(),effectiveMode(),sideRight);
+  CardLayout.Result result=CardLayout.compute(host.stage().getWidth(),host.stage().getHeight(),primaryIndex,layoutGap(),sideWidth(),previewHeight(),effectiveMode(),0,Ui.dp(host.context(),48),sizes);
+  return CardLayout.side(CardLayout.scaleMain(result,primaryIndex,host.stage().getWidth(),host.stage().getHeight(),layoutGap(),effectiveMode(),Ui.dp(host.context(),48),session.mainWindowPercent),host.stage().getWidth(),effectiveMode(),sideRight);
  }
  void layoutAddCard(int[] box){
   Button add=host.addCard();
@@ -163,15 +128,30 @@ final class TaskSurfaceRenderer {
   // moving — but it has no reason to hold the whole rail, because side cards are previews
   // either way. Both flags now drop at the first committed entrance frame rather than at the
   // end of the animation (TODO D3); finishArrival() keeps the 1500 ms escape hatch.
-  boolean blocked=s.layoutResize.pending||host.taskRotationRun()!=null||host.switching()||host.switchPreparation().pending()||host.recovering()||host.handoffPresentation();
-  boolean entranceRunning=host.entranceInputBlocked()||host.animation()!=null||host.addAnimation()!=null;
-  boolean preview=!isPrimary||blocked||entranceRunning;s.card.preview=preview;
-  s.card.gesturesEnabled=!s.layoutResize.pending&&host.layoutSwitchVisuals()==null&&host.taskRotationRun()==null&&!host.handoffPresentation()&&TransitionPolicy.gesturesEnabled(isPrimary,host.recovering(),entranceRunning,host.entranceInputBlocked());s.card.vertical=effectiveMode()==PaneLayout.TOP_BOTTOM;s.pin.setVisibility(s.pinned?View.VISIBLE:View.GONE);
+  boolean switching=arbiter.isActive(InteractionArbiter.Kind.LAYOUT_ANIMATION);
+  boolean recovering=arbiter.isActive(InteractionArbiter.Kind.RECOVERY);
+  boolean entranceBlocked=arbiter.isActive(InteractionArbiter.Kind.ENTRANCE_INPUT_BLOCK);
+  boolean closeActive=arbiter.isActive(InteractionArbiter.Kind.CLOSE);
+  boolean handoffActive=arbiter.isActive(InteractionArbiter.Kind.HANDOFF_PRESENTATION);
+  boolean switchingBlocked=switching&&!(isPrimary&&session.promoteInputUnlocked);
+  boolean blocked=s.layoutResize.pending||host.taskRotationRun()!=null||switchingBlocked||arbiter.isActive(InteractionArbiter.Kind.SWITCH_PREP)||recovering||closeActive||handoffActive;
+  boolean entranceRunning=entranceBlocked||arbiter.anyActive(InteractionArbiter.Kind.LAYOUT_ANIMATION.bit()|InteractionArbiter.Kind.ADD_ANIMATION.bit());
+  boolean preview=!isPrimary||blocked||(!session.promoteInputUnlocked&&entranceRunning);s.card.preview=preview;
+  s.card.gesturesEnabled=!s.layoutResize.pending&&!closeActive&&session.layoutSwitchVisuals==null&&host.taskRotationRun()==null&&!handoffActive&&TransitionPolicy.gesturesEnabled(isPrimary,recovering,entranceRunning||switching,entranceBlocked);s.card.vertical=effectiveMode()==PaneLayout.TOP_BOTTOM;s.pin.setVisibility(MainSideMotion.showPinBadge(isPrimary,s.pinned)?View.VISIBLE:View.GONE);
   s.card.setContentDescription(s.label+(isPrimary?"主应用，顶部菜单":"，点击切换，长按管理"));
   s.icon.setVisibility(isPrimary?View.GONE:View.VISIBLE);
   positionCardBadges(s,isPrimary);
   applyCardRadius(s,isPrimary);
-  try{if(rom.interceptInput.getBoolean(s.surface)!=preview){rom.interceptInput.setBoolean(s.surface,preview);s.surface.requestLayout();}}catch(Throwable e){host.fail(e);}
+  try{if(rom.interceptInput.getBoolean(s.surface)!=preview){rom.interceptInput.setBoolean(s.surface,preview);if(s.motionPose==null)s.surface.requestLayout();}}catch(Throwable e){host.fail(e);}
+ }
+ void unlockPromotedInput(WorkbenchSlot s){
+  if(s==null||s.released||!s.embedded||s.card==null||s.surface==null||!isPrimaryRole(s))return;
+  if(s.layoutResize.pending||host.taskRotationRun()!=null||session.layoutSwitchVisuals!=null||arbiter.anyActive(InteractionArbiter.Kind.SWITCH_PREP.bit()|InteractionArbiter.Kind.RECOVERY.bit()|InteractionArbiter.Kind.CLOSE.bit()|InteractionArbiter.Kind.HANDOFF_PRESENTATION.bit()|InteractionArbiter.Kind.ENTRANCE_INPUT_BLOCK.bit()|InteractionArbiter.Kind.ADD_ANIMATION.bit()))return;
+  s.card.preview=false;
+  s.card.gesturesEnabled=false;
+  try{
+   if(rom.interceptInput.getBoolean(s.surface))rom.interceptInput.setBoolean(s.surface,false);
+  }catch(Throwable e){Log.w(TAG,"promote_input_unlock_failed slot="+s.id,e);}
  }
  void positionCardBadges(WorkbenchSlot s,boolean isPrimary){
   // The enlarged main can overlap the lower part of a top rail. Keep side
@@ -186,7 +166,7 @@ final class TaskSurfaceRenderer {
   if(lp.gravity==gravity&&lp.topMargin==above&&lp.bottomMargin==below)return;
   lp.gravity=gravity;lp.topMargin=above;lp.bottomMargin=below;badge.setLayoutParams(lp);
  }
- int cardRadius(boolean isPrimary){return Ui.dp(host.context(),isPrimary?Ui.MAIN_RADIUS:Ui.SIDE_RADIUS);}
+ int cardRadius(boolean isPrimary){return effectiveMode()==PaneLayout.TASKBAR?0:Ui.dp(host.context(),isPrimary?Ui.MAIN_RADIUS:Ui.SIDE_RADIUS);}
  void applyCardRadius(WorkbenchSlot s,boolean isPrimary){
   if(s.card==null)return;
   if(s.motionPose!=null){motionOutline(s);return;}
@@ -218,13 +198,12 @@ final class TaskSurfaceRenderer {
   int longEdge=Math.max(1,Math.max(dm.widthPixels,dm.heightPixels));
   naturalBounds.set(0,0,shortEdge,longEdge);
   for(WorkbenchSlot s:session.slots)updateRenderBounds(s);
-  host.refreshIme();
  }
  void updateRenderBounds(WorkbenchSlot s){
   android.util.DisplayMetrics dm=host.resources().getDisplayMetrics();
   int[] size=OrientationPolicy.bounds(naturalBounds.width(),naturalBounds.height(),dm.widthPixels,dm.heightPixels,s.orientationAxis);
   // Source-pose ownership has its own buffer contract. Re-evaluate after handoff.
-  boolean sourceOwned=host.poseHeld()||host.handoffPresentation();
+  boolean sourceOwned=host.poseHeld()||arbiter.isActive(InteractionArbiter.Kind.HANDOFF_PRESENTATION);
   if(sourceOwned&&s.orientationAxis!=2&&s.renderBounds.height()>s.renderBounds.width())return;
   int[] target=LayoutRenderPolicy.bounds(size,effectiveMode(),s.orientationAxis,
     !sourceOwned&&s.layoutRatioRejectedTask!=s.taskId&&layoutResizable(s),host.stableStageWidth(),host.stableStageHeight(),layoutGap());
@@ -242,6 +221,21 @@ final class TaskSurfaceRenderer {
    Log.i(TAG,"render_bounds slot="+s.id+" axis="+s.orientationAxis+" size="+target[0]+"x"+target[1]+" layout_ratio="+ratio);
   }
   s.layoutRatioApplied=ratio;
+ }
+ void restoreFullscreenBounds(WorkbenchSlot s){
+  if(s==null||s.released||s.renderBounds.isEmpty())return;
+  android.util.DisplayMetrics dm=host.resources().getDisplayMetrics();
+  int shortEdge=Math.max(1,Math.min(dm.widthPixels,dm.heightPixels));
+  int longEdge=Math.max(1,Math.max(dm.widthPixels,dm.heightPixels));
+  if(naturalBounds.isEmpty())naturalBounds.set(0,0,shortEdge,longEdge);
+  int[] full=OrientationPolicy.bounds(naturalBounds.width(),naturalBounds.height(),dm.widthPixels,dm.heightPixels,s.orientationAxis);
+  int[] restored=LayoutRenderPolicy.fullscreenRestoreBounds(new int[]{s.renderBounds.width(),s.renderBounds.height()},full,s.orientationAxis);
+  if(restored==null)return;
+  s.layoutResize.cancel();s.layoutRatioApplied=false;
+  s.baseRenderBounds.set(0,0,restored[0],restored[1]);
+  s.renderBounds.set(0,0,restored[0],restored[1]);
+  s.drawEvidence.invalidate();s.fittedPose=null;
+  Log.i(TAG,"fullscreen_restore_bounds slot="+s.id+" task="+s.taskId+" size="+restored[0]+"x"+restored[1]);
  }
  boolean layoutResizable(WorkbenchSlot s){
   try{
@@ -286,7 +280,7 @@ final class TaskSurfaceRenderer {
       if(s.layoutResize.acknowledge(token,task,confirmed.width(),confirmed.height())){
        s.drawEvidence.invalidate();
        Log.i(TAG,"layout_resize_config_ack task="+task+" generation="+token+" bounds="+confirmed);
-       inputRole(s,session.slots.indexOf(s)==session.primary);
+       inputRole(s,isPrimaryRole(s));
       }
      }));host.stage().invalidate();
     });submitMotionFit(fit);host.stage().invalidate();
@@ -296,7 +290,7 @@ final class TaskSurfaceRenderer {
  }
  void refreshLayoutPolicy(WorkbenchSlot s,int task,int generation,long deadline){
   if(generation!=s.layoutPolicyGeneration||host.closing()||s.released||s.taskId!=task||host.stopped()||host.backgrounded()||SystemClock.uptimeMillis()>deadline)return;
-  if(host.switching()||s.layoutResize.pending||host.poseHeld()||host.handoffPresentation()||host.pendingEntrance()!=null||host.taskRotationRun()!=null){
+  if(s.layoutResize.pending||host.poseHeld()||arbiter.anyActive(InteractionArbiter.Kind.LAYOUT_ANIMATION.bit()|InteractionArbiter.Kind.CLOSE.bit()|InteractionArbiter.Kind.HANDOFF_PRESENTATION.bit()|InteractionArbiter.Kind.PENDING_ENTRANCE.bit()|InteractionArbiter.Kind.TASK_ROTATION.bit())){
    handler.postDelayed(()->refreshLayoutPolicy(s,task,generation,deadline),100);return;
   }
   Rect before=new Rect(s.renderBounds);updateRenderBounds(s);
@@ -304,11 +298,11 @@ final class TaskSurfaceRenderer {
  }
  void resizeSurface(WorkbenchSlot s){
   if(s.surface==null||s.released||s.renderBounds.isEmpty())return;
-  boolean measure=host.switching();long start=measure?System.nanoTime():0;
+  boolean measure=arbiter.isActive(InteractionArbiter.Kind.LAYOUT_ANIMATION);long start=measure?System.nanoTime():0;
   if(s.resizedTask!=s.taskId||!s.resizedBounds.equals(s.renderBounds)){
    try{rom.resizeMethod.invoke(s.surface,new Rect(s.renderBounds));s.resizedBounds.set(s.renderBounds);s.resizedTask=s.taskId;}
    catch(Throwable e){host.fail(e);}
-   finally{if(measure)host.recordResize(System.nanoTime()-start);}
+   finally{if(measure)session.resizeStats.record(System.nanoTime()-start);}
   }
   int[] plate=surfacePlate(s);scheduleLeashFit(s,plate[0],plate[1]);
  }
@@ -346,7 +340,7 @@ final class TaskSurfaceRenderer {
  void fitSurface(WorkbenchSlot s,int width,int height){
   if(s.surface==null||s.renderBounds.isEmpty())return;
   boolean rotate=rotatePresentation(s);
-  boolean preview=session.slots.indexOf(s)!=session.primary;
+  boolean preview=!isPrimaryRole(s);
   // Size the SurfaceView to the plate and let the task leash map into it.
   // Scaling the full-size SurfaceView overflows; FlexibleTaskView's parent
   // surface cannot clip that. Use the ROM's rotate-leash flag for games.
@@ -371,21 +365,13 @@ final class TaskSurfaceRenderer {
    slot.card.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
     if(!host.closing()&&!slot.released&&r>l&&b>t&&(l!=ol||t!=ot||r!=or||b!=ob)){fitRecoveryCover(slot,r-l,b-t);scheduleLeashFit(slot,r-l,b-t);}
    });
-   slot.card.setOnClickListener(v->host.promote(session.slots.indexOf(slot)));
-   slot.card.beginDrag=()->host.beginDrag(slot);slot.card.cancelDrag=()->host.finishDrag(slot,false);slot.card.dismiss=()->host.finishDrag(slot,true);
-   slot.card.beginSort=()->host.beginSideSort(slot);slot.card.moveSort=(x,y)->host.moveSideSort(x,y);slot.card.releaseSort=host::releaseSideSort;slot.card.dismissSortMenu=host::dismissSideSortMenu;
+   host.bindCardGestures(slot);
    slot.surface=(View)rom.canvas.constructor.newInstance(host.context());
-   EmbeddedTaskGuard.watch(slot.surface,host.taskId(),embedded->{
-    slot.embedded=embedded;
-    if(!embedded&&host.fullscreenRun()!=null&&host.fullscreenRun().lifecycle.open()&&host.fullscreenRun().main==slot){host.abortFullscreen(host.fullscreenRun(),"task_detached",true);return;}
-    if(!embedded){if(host.taskRotationRun()!=null&&host.taskRotationRun().slot==slot)host.finishTaskRotation(host.taskRotationRun(),"detached");slot.layoutResize.cancel();slot.drawEvidence.invalidate();slot.resizedTask=-1;slot.fittedPose=null;clearProjection(slot);Log.i(TAG,"task_transform_released slot="+slot.id+" task="+slot.taskId);}
-    else refitEmbeddedTask(slot);
-   });
    ((SurfaceView)slot.surface).getHolder().setFormat(android.graphics.PixelFormat.TRANSLUCENT);
    ((SurfaceView)slot.surface).getHolder().addCallback(new SurfaceHolder.Callback(){
     public void surfaceCreated(SurfaceHolder holder){restorePlate();}
     public void surfaceChanged(SurfaceHolder holder,int format,int w,int h){restorePlate();}
-    public void surfaceDestroyed(SurfaceHolder holder){if(host.taskRotationRun()!=null&&host.taskRotationRun().slot==slot)host.finishTaskRotation(host.taskRotationRun(),"surface_destroyed");slot.drawEvidence.invalidate();slot.windowDrawn=false;slot.contentProbeUnavailable=false;slot.fittedPose=null;slot.resizedTask=-1;}
+    public void surfaceDestroyed(SurfaceHolder holder){host.onSurfaceDestroyed(slot);slot.drawEvidence.invalidate();slot.windowDrawn=false;slot.contentProbeUnavailable=false;slot.fittedPose=null;slot.resizedTask=-1;slot.highRateVoted=false;}
     private void restorePlate(){handler.post(()->{
      if(host.closing()||slot.released)return;
      if(host.backdrop()!=null)host.backdrop().restoreSurface();
@@ -395,67 +381,14 @@ final class TaskSurfaceRenderer {
    });
    try{Field disable=SurfaceView.class.getDeclaredField("mDisableBackgroundLayer");disable.setAccessible(true);disable.setBoolean(slot.surface,true);}catch(Throwable e){Log.w(TAG,"surface_background_disable_failed",e);}
    slot.surface.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{if(!host.closing()&&!slot.released&&r>l&&b>t&&(l!=ol||t!=ot||r!=or||b!=ob))resizeSurface(slot);});
-   Class<?> listener=rom.canvas.listener;
-   Object proxy=Proxy.newProxyInstance(listener.getClassLoader(),new Class<?>[]{listener},(p,m,args)->{
-    if(m.getDeclaringClass()==Object.class){if(m.getName().equals("toString"))return "WorkbenchListener";if(m.getName().equals("hashCode"))return System.identityHashCode(p);if(m.getName().equals("equals"))return p==args[0];}
-    if(host.closing()||slot.released)return null;
-    if(m.getName().equals("onTaskCreated")||m.getName().equals("onTaskChanged")){
-     ComponentName top=(ComponentName)args[1];
-     int id=(Integer)args[0];if(slot.sourceTaskId>=0&&slot.taskId<0&&id!=slot.sourceTaskId){slot.failed=true;Log.e(TAG,"add_existing_identity_mismatch expected="+slot.sourceTaskId+" actual="+id);handler.post(()->{if(host.replacements().current()!=null&&host.replacements().current().fresh==slot)host.replacements().cancel(host.replacements().current(),"identity_mismatch");else host.removeSlot(slot,true);});return null;}
-     if(host.replacements().current()!=null&&host.replacements().current().fresh==slot&&!host.replacements().bind(host.replacements().current(),id)){slot.failed=true;handler.post(()->{if(host.replacements().current()!=null&&host.replacements().current().fresh==slot)host.replacements().cancel(host.replacements().current(),"task_changed");});return null;}
-     boolean firstTask=slot.taskId<0,taskChanged=slot.taskId!=id;if(taskChanged){Log.i(TAG,"task_ready slot="+slot.id+" task="+id);}slot.taskId=id;
-     if(taskChanged){slot.layoutResize.cancel();slot.layoutRatioRejectedTask=-2;slot.layoutRatioFallback.setEmpty();}
-     if(firstTask&&slot.layoutRatioApplied){
-      int token=slot.layoutResize.begin(id,slot.renderBounds.width(),slot.renderBounds.height(),SystemClock.uptimeMillis());
-      handler.post(()->awaitLayoutResize(slot,token));
-     }
-     long ratioDeadline=SystemClock.uptimeMillis()+5000;
-     int ratioGeneration=++slot.layoutPolicyGeneration;
-     handler.post(()->refreshLayoutPolicy(slot,id,ratioGeneration,ratioDeadline));
-     if(taskChanged)host.publishState(session.slots.size());
-     host.applyRotationIdentity(slot,id,null,true);
-     if(!slot.taskOrientation.bound(id)){
-      Log.i(TAG,"rotation_activity_callback_fallback slot="+slot.id+" task="+id+" component="+TaskIdentityController.flatten(top));
-      host.commitRotation(slot,id,RotationIdentity.choose(TaskIdentityController.flatten(top),null,null,null,slot.component.getPackageName()));
-     }
-     handler.removeCallbacks(host.immersivePoll());handler.post(host.immersivePoll());
-     host.updateDirectionEnvironment(slot);int nextAxis=slot.taskOrientation.axis();if(slot.taskOrientation.bound()&&firstTask&&slot.orientationAxis!=nextAxis){slot.orientationAxis=nextAxis;handler.post(host::scheduleLayout);}else host.queueTaskDirections();
-     slot.failed=false;host.refreshStatus();handler.post(()->{syncSurface(slot);host.focusPrimary("task_ready");host.maybeAnimateAddedCard();if(host.deferPortrait()&&id==slot.sourceTaskId)host.requestCoverPose(slot);if(id==host.pendingHangFront()||(firstTask&&slot.pickerLaunch&&!host.stopped()&&!host.backgrounded())){host.setPendingHangFront(-1);host.raiseHangContainer();}if(firstTask)slot.pickerLaunch=false;});
-    }else if(m.getName().equals("onTaskRectOrientationChanged")){
-     ActivityManager.RunningTaskInfo info=(ActivityManager.RunningTaskInfo)args[0];Rect requested=args[1] instanceof Rect?new Rect((Rect)args[1]):null;
-     if(info!=null&&requested!=null&&info.taskId==slot.taskId){
-      RotationIdentity callbackIdentity=host.readIdentity(info);
-      host.applyRotationIdentity(slot,info.taskId,info,true);
-      int rotation=TaskIdentityController.taskRotation(info);
-      if(slot.taskOrientation.update(info.taskId,callbackIdentity.rotationClass,requested.left,requested.top,requested.right,requested.bottom,rotation)){
-       int axis=slot.taskOrientation.axis();
-       Log.i(TAG,"task_orientation slot="+slot.id+" task="+info.taskId+" component="+slot.taskOrientation.rotationClass()+" axis="+axis+" bounds="+requested+" rotation="+slot.taskOrientation.rotation()+" previous_rotation="+slot.taskOrientation.previousRotation()+" source="+slot.taskOrientation.source()+" "+slot.taskOrientation.record());
-      }else if(!java.util.Objects.equals(callbackIdentity.rotationClass,slot.taskOrientation.rotationClass())){
-       Log.i(TAG,"task_orientation stale_activity slot="+slot.id+" task="+info.taskId+" callback="+callbackIdentity.rotationClass+" current="+slot.taskOrientation.rotationClass());
-      }
-      // Rebinding can change the direction even when the rect is stale or invalid.
-      // Claim the native transaction before FlexibleTaskView can apply its final
-      // orientation. Posting this work lets a target pose escape for one frame.
-      host.applyTaskDirections();
-     }
-    }else if(m.getName().equals("onInitialized")){
-     boolean success=Boolean.TRUE.equals(args[0]);
-     if(host.replacements().current()!=null&&host.replacements().current().fresh==slot)host.replacements().initialize(host.replacements().current(),success);
-     if(!success){slot.failed=true;Log.e(TAG,"task_start_failed slot="+slot.id);handler.post(()->{if(host.replacements().current()!=null&&host.replacements().current().fresh==slot)host.replacements().cancel(host.replacements().current(),"initialization_failed");else host.abandonEntrance(slot);});host.refreshStatus();}
-    }
-    else if(m.getName().equals("onTaskWindowDraw")&&((Integer)args[0])==slot.taskId){boolean drawn=Boolean.TRUE.equals(args[1]);Log.i(TAG,"task_draw slot="+slot.id+" drawn="+drawn);if(!drawn){slot.windowDrawn=false;slot.drawEvidence.invalidate();}else if(host.gestureHandoff()&&slot.orientationAxis==2&&!slot.drawEvidence.hasContent())handler.post(()->{syncSurface(slot);host.maybeAnimateAddedCard();});else{slot.windowDrawn=true;handler.post(()->{syncSurface(slot);host.maybeAnimateAddedCard();});}}
-    else if(m.getName().equals("onBackPressedOnTaskRoot")){int task=(Integer)args[0];handler.post(()->host.handleTaskRootBack(slot,task));}
-    else if(m.getName().equals("onTaskRemovalStarted")){int task=(Integer)args[0];handler.post(()->host.onEmbeddedTaskVanished(slot,task));}
-    return null;
-   });
-   rom.canvas.viewMethod("setListener").invoke(slot.surface,(Executor)host::runOnUiThread,proxy);
+   host.bindTaskCallbacks(slot);
    Bundle config=new Bundle();config.putInt("scenario",2);config.putParcelable("launchBounds",new Rect(slot.renderBounds));
    config.putBoolean("flexible_embeed_task_config_with_container",false);
    // reparentRotate otherwise adds a ColorDrawable which our transparent plate
    // immediately clears. That requests layout, and the layout callback reparents
    // again. Our wallpaper and content covers already own the plate background.
    config.putBoolean("use_default_background_color",false);
-   config.putBoolean("need_rotate_task_leash",host.deferPortrait()&&slot.sourceTaskId>=0&&slot.sourceTaskId==host.intent().getIntExtra("windowdeck_create_source_task",-1)?false:rotatePresentation(slot));
+   config.putBoolean("need_rotate_task_leash",host.deferPortrait()&&slot.sourceTaskId>=0&&slot.sourceTaskId==session.creationSourceTask?false:rotatePresentation(slot));
    // Native rotation otherwise promotes the Surface above the host window,
    // bypassing preview interception and recovery covers. Keep host controls on top.
    config.putBoolean("zorder_on_top",false);
@@ -479,7 +412,7 @@ final class TaskSurfaceRenderer {
      // a fit for the old plate before the new layout. ViewRoot.merge consumes it.
      boolean rotationOwns=(host.taskRotationRun()!=null&&host.taskRotationRun().slot==slot&&host.taskRotationRun().changingLayout)
        ||(host.rotationTransactions()!=null&&host.rotationTransactions().pending());
-     boolean fullscreenOwns=host.fullscreenRun()!=null&&host.fullscreenRun().lifecycle.open()&&host.fullscreenRun().main==slot;
+     boolean fullscreenOwns=slot.fullscreenOwned;
      if(fitted&&(slot.motionPose!=null||(host.deferPortrait()&&slot==host.poseSlot())||rotationOwns||fullscreenOwns||projectedHostFrameReady(slot))&&(!host.closing()||fullscreenOwns)&&!host.stopped()&&!host.backgrounded()
        &&Looper.myLooper()==handler.getLooper()&&host.stage().isAttachedToWindow()&&host.stage().isHardwareAccelerated()){
       submitMotionFit(t);host.stage().invalidate();return true;
@@ -495,18 +428,18 @@ final class TaskSurfaceRenderer {
    FrameLayout.LayoutParams pinLp=new FrameLayout.LayoutParams(Ui.dp(host.context(),16),Ui.dp(host.context(),16),Gravity.BOTTOM|Gravity.LEFT);pinLp.leftMargin=Ui.dp(host.context(),32);pinLp.bottomMargin=Ui.dp(host.context(),8);slot.card.addView(slot.pin,pinLp);
    positionCardBadges(slot,session.slots.indexOf(slot)==session.primary);
    host.stage().addView(slot.card);host.layoutCaption();host.status().bringToFront();
-   handler.postDelayed(()->{if(!host.closing()&&!slot.released&&slot.taskId<0){slot.failed=true;host.abandonEntrance(slot);host.refreshStatus();Log.w(TAG,"startup_timeout slot="+slot.id);}},10000);
-  }catch(Throwable e){slot.failed=true;if(host.replacements().current()!=null&&host.replacements().current().fresh==slot)host.replacements().cancel(host.replacements().current(),"create_failed");host.fail(e);}
+   host.onWindowStarted(slot);
+  }catch(Throwable e){slot.failed=true;host.onWindowCreateFailed(slot);host.fail(e);}
  }
  float[] displayQuad(WorkbenchSlot s,int w,int h){
   if(s.motionPose!=null)return CardMotion.localQuad(s.motionPose,w,h);
-  return roleQuad(w,h,s.card.getLeft(),s.card.getTop(),session.slots.indexOf(s)!=session.primary);
+  return roleQuad(w,h,s.card.getLeft(),s.card.getTop(),!isPrimaryRole(s));
  }
  float[] roleQuad(int w,int h,float left,float top,boolean preview){
   return roleQuad(w,h,left,top,preview,false);
  }
  float[] roleQuad(int w,int h,float left,float top,boolean preview,boolean target){
-  if(!AtomicPresentation.perspective(atomicRotate,preview)||rom.leashMatrix4==null)
+  if(effectiveMode()==PaneLayout.TASKBAR||!AtomicPresentation.perspective(atomicRotate,preview)||rom.leashMatrix4==null)
    return new float[]{0,0,w,0,w,h,0,h};
   CanvasStage stage=host.stage();
   CardSpace space=stage.cardSpace();
@@ -535,9 +468,12 @@ final class TaskSurfaceRenderer {
   return pose==null?null:CardMotion.rebox(pose,box);
  }
  CardMotion.Pose surfacePose(WorkbenchSlot s,int w,int h){
+  return surfacePose(s,w,h,presentationSize(s));
+ }
+ CardMotion.Pose surfacePose(WorkbenchSlot s,int w,int h,int[] src){
   if(s.motionPose!=null)return s.motionPose;
-  boolean preview=session.slots.indexOf(s)!=session.primary;
-  float[] box=cardBox(s),quad=displayQuad(s,w,h);int[] src=presentationSize(s);
+  boolean preview=!isPrimaryRole(s);
+  float[] box=cardBox(s),quad=displayQuad(s,w,h);
   int[] crop=new int[]{0,0,src[0],src[1]};
   for(int i=0;i<8;i+=2){quad[i]*=box[2]/Math.max(1,w);quad[i+1]*=box[3]/Math.max(1,h);}
   float radius=(s.renderRadius<0?cardRadius(!preview):s.renderRadius)*Math.min(s.card.getScaleX(),s.card.getScaleY());
@@ -556,7 +492,22 @@ final class TaskSurfaceRenderer {
  void scheduleLeashFit(WorkbenchSlot s,int w,int h){
   if(s.surface==null||s.fitPosted)return;
   s.fitPosted=true;
-  s.surface.post(()->{s.fitPosted=false;if(!host.closing()&&!s.released&&s.surface!=null)reparentSurface(s);});
+  s.surface.post(()->{
+   s.fitPosted=false;
+   if(host.closing()||s.released||s.surface==null)return;
+   if(canRefitWithoutNativeReparent(s))refitEmbeddedTask(s);
+   else reparentSurface(s);
+  });
+ }
+ private boolean canRefitWithoutNativeReparent(WorkbenchSlot s){
+  if(s.motionPose==null||!s.embedded||s.taskId<0||host.poseHeld()||host.deferPortrait())return false;
+  try{
+   if(rom.rotateTaskLeash.getBoolean(s.surface)!=rotatePresentation(s))return false;
+   SurfaceControl plate=((SurfaceView)s.surface).getSurfaceControl();
+   if(plate==null||!plate.isValid())return false;
+   SurfaceControl leash=(SurfaceControl)rom.taskLeash.get(s.surface);
+   return EmbeddedTaskGuard.mayReparent(s.surface,s.taskId,leash);
+  }catch(Throwable e){return false;}
  }
  static float[] identity4(){return new float[]{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};}
  void clearProjection(WorkbenchSlot s){
@@ -582,14 +533,21 @@ final class TaskSurfaceRenderer {
    return bounds!=null&&bounds.width()>1&&bounds.height()>1?new Rect(0,0,bounds.width(),bounds.height()):null;
   }catch(Throwable e){return null;}
  }
+ static boolean writeFullscreenSideHidden(WorkbenchSlot s,SurfaceControl.Transaction t){
+  if(s.released||!s.embedded||!(s.surface instanceof SurfaceView))return false;
+  SurfaceControl plate=((SurfaceView)s.surface).getSurfaceControl();
+  if(plate==null||!plate.isValid())return false;
+  // Hide our plate, not the task leash: a detached task must retain its own alpha.
+  t.setAlpha(plate,0f);return true;
+ }
  boolean writeLeashFit(WorkbenchSlot s,SurfaceControl.Transaction t){
   // Native reparent callbacks can arrive after exit has locked normal fitting.
-  if(s.fullscreenHidden)return host.writeFullscreenSideHidden(s,t);
+  if(s.fullscreenHidden)return writeFullscreenSideHidden(s,t);
   if(host.poseHeld()&&s==host.poseSlot())return host.writeHeldPose(s,t);
-  boolean fullscreenOwns=host.fullscreenRun()!=null&&host.fullscreenRun().lifecycle.open()&&host.fullscreenRun().main==s;
+  boolean fullscreenOwns=s.fullscreenOwned;
   if((host.closing()&&!fullscreenOwns)||host.stopped()||host.backgrounded()||!s.embedded||s.released||s.surface==null||s.card==null||rom.taskLeash==null)return false;
   int w=s.surface.getWidth(),h=s.surface.getHeight();if(w<2||h<2)return false;
-  boolean preview=session.slots.indexOf(s)!=session.primary,rotate=rotatePresentation(s);
+  boolean preview=!isPrimaryRole(s),rotate=rotatePresentation(s);
   try{
    SurfaceControl leash=(SurfaceControl)rom.taskLeash.get(s.surface);
    SurfaceControl plate=((SurfaceView)s.surface).getSurfaceControl();
@@ -597,13 +555,25 @@ final class TaskSurfaceRenderer {
     host.stage().surfaceAperture(s.card,null);return false;
    }
    writeSurfaceOrder(s,t,plate,preview);
+   boolean highRate=s.motionPose!=null&&arbiter.anyActive(InteractionArbiter.Kind.LAYOUT_ANIMATION.bit()|InteractionArbiter.Kind.ADD_ANIMATION.bit());
+   if(highRate&&!s.highRateVoted){
+    t.setFrameRate(plate,120f,Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+    s.highRateVoted=true;
+   }else if(!highRate&&s.highRateVoted){
+    t.clearFrameRate(plate);
+    s.highRateVoted=false;
+   }
    t.setCrop(plate,new Rect(0,0,w,h));
    try{Field bg=SurfaceView.class.getDeclaredField("mBackgroundControl");bg.setAccessible(true);SurfaceControl background=(SurfaceControl)bg.get(s.surface);if(background!=null&&background.isValid())t.setVisibility(background,false);}catch(Throwable ignored){}
    float[] target=displayQuad(s,w,h);
    TaskIdentityController.RotationRun rotation=host.taskRotationRun();
    if(s.renderBounds.isEmpty())return false;
-   int[] src=presentationSize(s);
-   CardMotion.Pose pose=surfacePose(s,w,h);
+   Rect actual=rotation!=null&&rotation.slot==s&&rotation.changingLayout&&!rotation.started?taskBuffer(s):null;
+   boolean holdPrechangeBuffer=actual!=null&&actual.width()==rotation.width&&actual.height()==rotation.height&&!actual.equals(s.renderBounds);
+   android.util.DisplayMetrics dm=host.resources().getDisplayMetrics();
+   boolean fitRotate=holdPrechangeBuffer?OrientationPolicy.rotatePresentation(rotation.width,rotation.height,dm.widthPixels,dm.heightPixels):rotate;
+   int[] src=holdPrechangeBuffer?OrientationPolicy.presentationSize(rotation.width,rotation.height,fitRotate):presentationSize(s);
+   CardMotion.Pose pose=surfacePose(s,w,h,src);
    // FlexibleTaskView also rounds the parent SurfaceView plate. During a main→side
    // exchange the retained plate is initially scaled about 5x; its fixed radius
    // would clip the correctly rounded task into an excessively round rectangle.
@@ -613,11 +583,11 @@ final class TaskSurfaceRenderer {
      (AtomicPresentation.perspective(atomicRotate,preview)&&rom.leashMatrix4!=null))?0f:
      (float)(s.renderRadius<0?cardRadius(!preview):s.renderRadius));
    float x=pose.crop[0],y=pose.crop[1],r=x+pose.crop[2],b=y+pose.crop[3];
-   float[] source=CardMotion.sourceQuad(pose,src[0],rotate);
-   Rect rect=rotate?new Rect((int)Math.floor(y),(int)Math.floor(src[0]-r),(int)Math.ceil(b),(int)Math.ceil(src[0]-x)):new Rect((int)Math.floor(x),(int)Math.floor(y),(int)Math.ceil(r),(int)Math.ceil(b));
+   float[] source=CardMotion.sourceQuad(pose,src[0],fitRotate);
+   Rect rect=fitRotate?new Rect((int)Math.floor(y),(int)Math.floor(src[0]-r),(int)Math.ceil(b),(int)Math.ceil(src[0]-x)):new Rect((int)Math.floor(x),(int)Math.floor(y),(int)Math.ceil(r),(int)Math.ceil(b));
    int[] projectedBounds=CardPerspective.bounds(w,h,target);
    t.setCrop(plate,new Rect(projectedBounds[0],projectedBounds[1],projectedBounds[2],projectedBounds[3]));
-   if(rotation!=null&&rotation.slot==s&&rotation.changingLayout){
+   if(rotation!=null&&rotation.slot==s&&rotation.changingLayout&&!holdPrechangeBuffer){
     host.ensureRotationMotion(rotation);
     target=rotation.nativeMotion.target(source,target,rotation.fraction);
     // Official enter does not shrink. The plate crop clips the overflow, the same way the screen does.
@@ -648,7 +618,7 @@ final class TaskSurfaceRenderer {
    }else if(rom.leashMatrix!=null){
     rom.leashMatrix.invoke(t,leash,m[0],m[3],m[1],m[4]);t.setPosition(leash,m[2],m[5]);
    }
-   if(host.layoutSwitchVisuals()!=null&&!preview)host.layoutSwitchVisuals().fitBlur(t,plate,w,h,
+   if(session.layoutSwitchVisuals!=null&&!preview)session.layoutSwitchVisuals.fitBlur(t,plate,w,h,
      pose.radius/Math.max(0.0001f,Math.min(pose.box[2]/w,pose.box[3]/h)));
    // Native SurfaceView only punches its unprojected rectangle in the host.
    // Use the presentation quad (before independent task rotation) for that hole.
@@ -664,9 +634,11 @@ final class TaskSurfaceRenderer {
    // Local coordinates are meaningful only under this plate. WM can reparent
    // a still-embedded task during an Activity transition, retaining our scale.
    if(EmbeddedTaskGuard.mayReparent(s.surface,s.taskId,leash))t.reparent(leash,plate);
-   s.fittedTask=s.taskId;s.fittedAxis=s.orientationAxis;s.fittedLayer=LiveTaskContent.layerId(leash);s.fittedBounds.set(s.renderBounds);
-   if(++s.leashWrites<=3)Log.i(TAG,"leash_atomic slot="+s.id+" perspective="+perspective+" rotate="+rotate+" plate="+w+"x"+h+" matrix="+java.util.Arrays.toString(m));
-   if(rotation!=null&&rotation.slot==s&&rotation.changingLayout){
+   s.fittedTask=s.taskId;s.fittedAxis=s.orientationAxis;s.fittedLayer=LiveTaskContent.layerId(leash);
+   if(holdPrechangeBuffer)s.fittedBounds.set(0,0,rotation.width,rotation.height);
+   else s.fittedBounds.set(s.renderBounds);
+   if(++s.leashWrites<=3)Log.i(TAG,"leash_atomic slot="+s.id+" perspective="+perspective+" rotate="+fitRotate+" plate="+w+"x"+h+" matrix="+java.util.Arrays.toString(m));
+   if(rotation!=null&&rotation.slot==s&&rotation.changingLayout&&!holdPrechangeBuffer){
     int step=Math.min(4,(int)(rotation.fraction*4));
     if(step>rotation.lastLoggedStep){
      rotation.lastLoggedStep=step;
@@ -687,11 +659,11 @@ final class TaskSurfaceRenderer {
   if(viewRootSurface==null||!viewRootSurface.isValid())throw new IllegalStateException("Missing host surface");
   // AOSP's setter records the next traversal's requested sublayer. Also write it
   // into this fit transaction, so role swaps do not wait for another traversal.
-  boolean lifted=host.sideSortLifted(s);
+  boolean lifted=s.lifted;
   ((SurfaceView)s.surface).setZOrderMediaOverlay(!preview||lifted);
   if(surfaceRelativeLayer==null)surfaceRelativeLayer=SurfaceControl.Transaction.class.getMethod("setRelativeLayer",SurfaceControl.class,SurfaceControl.class,int.class);
-  PreviewCard retiring=host.stage().retiringCard;
-  int layer=!preview||lifted?-1:retiring!=null&&retiring!=s.card?-3:-2;
+  ArrayList<PreviewCard> retiring=host.stage().retiringCards;
+  int layer=MainSideMotion.surfaceLayer(!preview,lifted,retiring.indexOf(s.card),retiring.size());
   surfaceRelativeLayer.invoke(t,plate,viewRootSurface,layer);
  }
  void apply(WorkbenchSlot s,int[] r){
@@ -702,7 +674,7 @@ final class TaskSurfaceRenderer {
   if(lp.width!=r[2]||lp.height!=r[3]||lp.leftMargin!=r[0]||lp.topMargin!=r[1]){
    lp.width=r[2];lp.height=r[3];lp.leftMargin=r[0];lp.topMargin=r[1];s.card.setLayoutParams(lp);
   }
-  clipSide(s.card,r[2],r[3],session.slots.indexOf(s)!=session.primary);
+  clipSide(s.card,r[2],r[3],!isPrimaryRole(s));
   fitRecoveryCover(s,r[2],r[3]);
   // A configuration can change even if the plate keeps the same pixel size.
   resizeSurface(s);
@@ -730,15 +702,21 @@ final class TaskSurfaceRenderer {
    // present. Without that hook, retain the earlier motion-only fallback.
    try{
     if(rom.cornerRadius!=null&&rom.cornerRadius.getFloat(s.surface)!=0f)rom.cornerRadius.setFloat(s.surface,0f);
-    float hole=((Number)rom.viewApi.getMethod("getCornerRadius").invoke(s.surface)).floatValue();
-    if(hole!=0f)rom.viewApi.getMethod("setCornerRadius",float.class).invoke(s.surface,0f);
+    if(surfaceGetCornerRadius==null){
+     surfaceGetCornerRadius=rom.viewApi.getMethod("getCornerRadius");
+     surfaceSetCornerRadius=rom.viewApi.getMethod("setCornerRadius",float.class);
+    }
+    float hole=((Number)surfaceGetCornerRadius.invoke(s.surface)).floatValue();
+    if(hole!=0f)surfaceSetCornerRadius.invoke(s.surface,0f);
    }catch(Throwable e){Log.w(TAG,"motion_corner_radius_failed slot="+s.id,e);}
   }
  }
  void poseCard(WorkbenchSlot s,CardMotion.Pose pose,CardMotion.Pose target){
+  boolean entering=s.motionPose==null;
   s.motionPose=pose;s.card.setPivotX(0);s.card.setPivotY(0);
   s.card.setTranslationX(pose.box[0]-target.box[0]);s.card.setTranslationY(pose.box[1]-target.box[1]);
-  s.card.setScaleX(pose.box[2]/target.box[2]);s.card.setScaleY(pose.box[3]/target.box[3]);motionOutline(s);
+  s.card.setScaleX(pose.box[2]/target.box[2]);s.card.setScaleY(pose.box[3]/target.box[3]);
+  if(entering||s.card.getClipToOutline())motionOutline(s);
  }
  boolean projectedHostFrameReady(WorkbenchSlot s){
   return s.card!=null&&s.card.surfaceAperture!=null&&Looper.myLooper()==handler.getLooper()
@@ -760,12 +738,13 @@ final class TaskSurfaceRenderer {
  void removeMotionFitListener(){
   if(motionFitListener!=null){host.stage().getViewTreeObserver().removeOnPreDrawListener(motionFitListener);motionFitListener=null;}
  }
+ private Method surfaceGetCornerRadius,surfaceSetCornerRadius;
  void raiseMain(){
   if(session.primary<0||session.primary>=session.slots.size())return;
   WorkbenchSlot s=session.slots.get(session.primary);host.stage().mainCard=s.card;if(s.card!=null)s.card.bringToFront();
   if(host.status()!=null)host.status().bringToFront();
  }
-void resetCardTransform(WorkbenchSlot s){s.card.setTranslationX(0);s.card.setTranslationY(0);s.card.setScaleX(1);s.card.setScaleY(1);s.motionFromRadius=-1f;s.renderRadius=-1;applyCardRadius(s,session.slots.indexOf(s)==session.primary);}
+void resetCardTransform(WorkbenchSlot s){s.card.setTranslationX(0);s.card.setTranslationY(0);s.card.setScaleX(1);s.card.setScaleY(1);s.card.setAlpha(1f);s.motionFromRadius=-1f;s.renderRadius=-1;applyCardRadius(s,isPrimaryRole(s));}
 void transformCard(WorkbenchSlot s,int[] from,int[] target,float fraction){
   s.card.setPivotX(0);s.card.setPivotY(0);float remaining=1-fraction;
   s.card.setTranslationX((from[0]-target[0])*remaining);s.card.setTranslationY((from[1]-target[1])*remaining);
@@ -776,7 +755,7 @@ void transformCard(WorkbenchSlot s,int[] from,int[] target,float fraction){
 }
 void animateCardRadius(WorkbenchSlot s,float fraction,float scaleX,float scaleY){
   if(s.card==null)return;
-  boolean isPrimary=session.slots.indexOf(s)==session.primary;
+  boolean isPrimary=isPrimaryRole(s);
   if(AtomicPresentation.perspective(atomicRotate,!isPrimary))return;
   float target=cardRadius(isPrimary),from=s.motionFromRadius<0?target:s.motionFromRadius;
   int radius=Math.round(MotionSpec.viewRadius(from,target,fraction,scaleX,scaleY));

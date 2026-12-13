@@ -45,19 +45,29 @@ jobs:
           python3 tools/prepare_release.py --mode "$RELEASE_CHANNEL" \
             --releases "$RUNNER_TEMP/releases.json" --output-dir "$RUNNER_TEMP/release-plan" --apply
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         if: steps.plan.outputs.publish == 'true'
         uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: 21
 
       - name: Set up Android SDK
         if: steps.plan.outputs.publish == 'true'
         uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
-          packages: platforms;android-35 build-tools;35.0.0
+          packages: platforms;android-37.2 build-tools;37.0.0
           log-accepted-android-sdk-licenses: false
+
+      - name: Set up Gradle 9.6.1
+        if: steps.plan.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o gradle.zip https://services.gradle.org/distributions/gradle-9.6.1-bin.zip
+          echo "9c0f7faeeb306cb14e4279a3e084ca6b596894089a0638e68a07c945a32c9e14  gradle.zip" | sha256sum -c
+          unzip -q gradle.zip
+          echo "WINDOWDECK_GRADLE=$RUNNER_TEMP/gradle-9.6.1/bin/gradle" >> "$GITHUB_ENV"
 
       - name: Fetch Xposed API 82
         if: steps.plan.outputs.publish == 'true'
@@ -106,11 +116,11 @@ jobs:
           sdk="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
           version=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' module/AndroidManifest.xml)
           apk="$WINDOWDECK_APK"
-          identity=$("$sdk/build-tools/35.0.0/aapt" dump badging "$apk" | sed -n '1p')
+          identity=$("$sdk/build-tools/37.0.0/aapt" dump badging "$apk" | sed -n '1p')
           [[ "$identity" == *"name='io.github.xitc.windowdeck'"* ]]
           [[ "$identity" == *"versionCode='${{ steps.plan.outputs.code }}'"* ]]
           [[ "$identity" == *"versionName='$version'"* ]]
-          "$sdk/build-tools/35.0.0/apksigner" verify --print-certs "$apk" \
+          "$sdk/build-tools/37.0.0/apksigner" verify --print-certs "$apk" \
             | grep a9b3625015d7023dd3e979e871e93a33f83cfcaa7090664348d01a8a23c572ae > /dev/null
 
       - name: Publish release

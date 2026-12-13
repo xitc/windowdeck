@@ -17,14 +17,14 @@ final class CardLayout {
   int p=Math.max(0,Math.min(primary,count-1));
   for(int i=0;i<count;i++){
    int[] box=cards[i],size=renderSizes[i];
-   if(size[0]>0&&size[1]>0&&i==p)contain(box,size[0],size[1]);
+   if(size[0]>0&&size[1]>0&&(i==p||mode==PaneLayout.TASKBAR))contain(box,size[0],size[1]);
   }
   return new Result(cards,add);
  }
  /** Resize only the visible main plate. Keep task buffers and side hit targets intact. */
  static Result scaleMain(Result result,int primary,int w,int h,int unit,int mode,int minTouch,int percent){
   percent=mainPercent(percent);
-  if(percent==MAIN_DEFAULT_PERCENT||result.cards.length==0||w<=0||h<=0)return result;
+  if(mode==PaneLayout.TASKBAR||percent==MAIN_DEFAULT_PERCENT||result.cards.length==0||w<=0||h<=0)return result;
   int p=Math.max(0,Math.min(primary,result.cards.length-1));
   int[] main=result.cards[p];
   if(main[2]<=0||main[3]<=0)return result;

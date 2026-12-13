@@ -10,6 +10,21 @@ final class ImeFloatGeometry {
   a=d=rotate?0:scale;b=rotate?-scale:0;c=rotate?scale:0;
   this.left=left;this.top=top;this.width=width;this.travelX=travelX;this.travelY=travelY;
  }
+ // WMS uses (imeHeight - (displayHeight - frameHeight - statusHeight)) / scale - 1.
+ static int dockFrameHeight(int height,int status){
+  return status>1&&status<height?height-status+1:height;
+ }
+ // A rotated task still receives a portrait IME from the portrait display.
+ // Keep the keyboard centered on the visual bottom edge without stretching keys.
+ static ImeFloatGeometry rotatedDock(int left,int top,int right,int bottom,
+   int dl,int dt,int dr,int db,int leashX,int leashY){
+  int w=right-left,h=bottom-top;
+  if(w<=0||h<=0||left<dl||top<dt||right>dr||bottom!=db||w<(dr-dl)*.7f)return null;
+  float scale=Math.min(1f,Math.min((db-dt)/(float)w,(dr-dl)*.5f/h));
+  float y=dt+(db-dt-w*scale)/2f;
+  return new ImeFloatGeometry(scale,dl+scale*(bottom-leashY),y-scale*(left-leashX),
+    true,dl,y,h*scale,0,0);
+ }
  static ImeFloatGeometry place(int left,int top,int right,int bottom,
    int dl,int dt,int dr,int db,int leashX,int leashY,int margin,boolean rotate,
    int insetLeft,int insetTop,int insetRight,int insetBottom,float anchorX,float anchorY){

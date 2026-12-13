@@ -13,16 +13,22 @@ final class FullscreenRotationCut {
  private static final String TAG="WindowDeck",ACTION=BuildIdentity.APPLICATION_ID+".FULLSCREEN_ROTATION_CUT";
  private static final String REMOTE="android.window.IRemoteTransition",FINISH="android.window.IRemoteTransitionFinishedCallback";
  private static final String SHELL="com.android.wm.shell.shared.IShellTransitions";
+ private static final int EVENT_APPLIED=IBinder.FIRST_CALL_TRANSACTION+1;
+ private static final int EVENT_CONSUMED=IBinder.FIRST_CALL_TRANSACTION+2;
+ private static final int EVENT_FAILED=IBinder.FIRST_CALL_TRANSACTION+3;
  private static final Handler MAIN=new Handler(Looper.getMainLooper());
  private static ClassLoader launcherLoader;
  private static IBinder shellBinder;
  private static Lease active;
  private static boolean registered;
  interface Ready {void ready(IBinder lease);}
+ interface CutObserver {void onCut(String event);}
  static void installLauncher(ClassLoader loader) throws Exception {
   launcherLoader=loader;
   Class<?> service=loader.loadClass("com.android.quickstep.TouchInteractionService");boolean found=false;
-  for(Class<?> nested:service.getDeclaredClasses()){
+  java.util.Set<Class<?>> owners=new java.util.LinkedHashSet<>(java.util.Arrays.asList(service.getDeclaredClasses()));
+  for(Field field:service.getDeclaredFields())owners.add(field.getType());
+  for(Class<?> nested:owners){
    if(nested.getSuperclass()==null||!nested.getSuperclass().getName().equals("com.oplus.quickstep.proxy.OplusAbsOverviewProxyImpl"))continue;
    Method initialize=nested.getDeclaredMethod("onInitialize",Bundle.class);
    XposedBridge.hookMethod(initialize,new XC_MethodHook(){protected void beforeHookedMethod(MethodHookParam p){
@@ -41,17 +47,47 @@ final class FullscreenRotationCut {
     int uid=c.getPackageManager().getApplicationInfo("com.oplus.pscanvas",0).uid;
     if(getSentFromUid()!=uid||uid/100000!=android.os.Process.myUid()/100000||intent.getIntExtra("version",-1)!=Version.CODE)return;
     int task=intent.getIntExtra("container",-1);if(task<0||shellBinder==null||!shellBinder.isBinderAlive())return;
+    Bundle observerBundle=intent.getBundleExtra("observer_bundle");
+    IBinder observer=observerBundle==null?null:observerBundle.getBinder("observer");
     if(active!=null)active.close();
-    Lease lease=new Lease(c,uid,task);lease.arm();active=lease;
+    Lease lease=new Lease(c,uid,task,observer);lease.arm();active=lease;
     Bundle result=new Bundle();result.putBinder("lease",lease);setResultExtras(result);setResultCode(1);
    }catch(Throwable e){Log.w(TAG,"fullscreen_rotation_cut_unavailable",e);}
   }},new IntentFilter(ACTION),null,MAIN,Context.RECEIVER_EXPORTED);
  }
- static void arm(Context context,int task,Ready ready){
+ static void arm(Context context,int task,Ready ready){arm(context,task,ready,null);}
+ static void arm(Context context,int task,Ready ready,CutObserver observer){
   Intent intent=new Intent(ACTION).setPackage("com.android.launcher").putExtra("container",task).putExtra("version",Version.CODE);
-  context.sendOrderedBroadcast(intent,null,new BroadcastReceiver(){public void onReceive(Context c,Intent i){
+  if(observer!=null){
+   try{
+    int launcherUid=context.getPackageManager().getApplicationInfo("com.android.launcher",0).uid;
+    if(launcherUid/100000==android.os.Process.myUid()/100000){
+     Bundle observerBundle=new Bundle();
+     observerBundle.putBinder("observer",new ObserverBinder(launcherUid,observer));
+     intent.putExtra("observer_bundle",observerBundle);
+    }
+   }catch(Throwable e){Log.w(TAG,"fullscreen_rotation_cut_observer_unavailable",e);}
+  }
+  android.app.BroadcastOptions options=android.app.BroadcastOptions.makeBasic();
+  options.setShareIdentityEnabled(true);
+  options.setDeferralPolicy(android.app.BroadcastOptions.DEFERRAL_POLICY_NONE);
+  intent.addFlags(Intent.FLAG_RECEIVER_FOREGROUND|Intent.FLAG_RECEIVER_REGISTERED_ONLY);
+  context.sendOrderedBroadcast(intent,null,options.toBundle(),new BroadcastReceiver(){public void onReceive(Context c,Intent i){
    Bundle result=getResultExtras(false);ready.ready(getResultCode()==1&&result!=null?result.getBinder("lease"):null);
   }},MAIN,0,null,null);
+ }
+ private static final class ObserverBinder extends Binder {
+  final int launcherUid;final CutObserver observer;
+  ObserverBinder(int launcherUid,CutObserver observer){this.launcherUid=launcherUid;this.observer=observer;}
+  @Override protected boolean onTransact(int code,Parcel data,Parcel reply,int flags) throws RemoteException {
+   if(code==IBinder.INTERFACE_TRANSACTION){if(reply!=null)reply.writeString(ACTION);return true;}
+   data.enforceInterface(ACTION);data.enforceNoDataAvail();
+   if(Binder.getCallingUid()!=launcherUid)throw new SecurityException("rotation cut observer");
+   final String event=code==EVENT_APPLIED?"applied":code==EVENT_CONSUMED?"consumed":code==EVENT_FAILED?"failed":null;
+   if(event==null)return super.onTransact(code,data,reply,flags);
+   MAIN.post(()->observer.onCut(event));
+   return true;
+  }
  }
  static void release(IBinder lease){
   if(lease==null)return;
@@ -59,9 +95,9 @@ final class FullscreenRotationCut {
   catch(Throwable e){Log.w(TAG,"fullscreen_rotation_cut_release_failed",e);}finally{data.recycle();}
  }
  private static final class Lease extends Binder {
-  final Context context;final int uid,task;final Runnable expiry=this::close;
-  Object shell,remote;boolean closed;
-  Lease(Context context,int uid,int task){this.context=context;this.uid=uid;this.task=task;}
+  final Context context;final int uid,task;final IBinder observer;final Runnable expiry=this::close;
+  Object shell,remote;boolean closed,notified;
+  Lease(Context context,int uid,int task,IBinder observer){this.context=context;this.uid=uid;this.task=task;this.observer=observer;}
   void arm() throws Exception {
    IBinder cookie=taskCookie();
    Class<?> api=launcherLoader.loadClass(SHELL),remoteType=Class.forName("android.window.RemoteTransition");
@@ -106,6 +142,14 @@ final class FullscreenRotationCut {
     if(!cookie.equals(host.getClass().getField("mLaunchCookie").get(host)))throw new IllegalStateException("exact task filter lost in parcel");
    }finally{parcel.recycle();}
   }
+  void notifyObserver(int eventCode){
+   if(observer==null||notified)return;
+   notified=true;
+   Parcel data=Parcel.obtain();
+   try{data.writeInterfaceToken(ACTION);observer.transact(eventCode,data,null,IBinder.FLAG_ONEWAY);}
+   catch(Throwable e){Log.w(TAG,"fullscreen_rotation_cut_notify_failed",e);}
+   finally{data.recycle();}
+  }
   void close(){
    if(closed)return;closed=true;MAIN.removeCallbacks(expiry);if(active==this)active=null;
    if(remote!=null&&shell!=null)try{launcherLoader.loadClass(SHELL).getMethod("unregisterRemote",remote.getClass()).invoke(shell,remote);}
@@ -122,10 +166,11 @@ final class FullscreenRotationCut {
   @Override protected boolean onTransact(int code,Parcel data,Parcel reply,int flags) throws RemoteException {
    if(code==IBinder.INTERFACE_TRANSACTION){if(reply!=null)reply.writeString(REMOTE);return true;}
    data.enforceInterface(REMOTE);
-   if(code==4){data.readStrongBinder();data.readBoolean();data.enforceNoDataAvail();MAIN.post(lease::close);return true;}
-   if(code==5){data.enforceNoDataAvail();MAIN.post(lease::close);return true;}
+   if(code==4){data.readStrongBinder();data.readBoolean();data.enforceNoDataAvail();MAIN.post(()->{lease.notifyObserver(EVENT_CONSUMED);lease.close();});return true;}
+   if(code==5){data.enforceNoDataAvail();MAIN.post(()->{lease.notifyObserver(EVENT_CONSUMED);lease.close();});return true;}
    if(code!=1&&code!=2)return super.onTransact(code,data,reply,flags);
    Object info=null;SurfaceControl.Transaction transaction=null;IBinder callback=null;
+   boolean applied=false;
    try{
     data.readStrongBinder();
     Parcelable.Creator<?> creator=(Parcelable.Creator<?>)Class.forName("android.window.TransitionInfo").getField("CREATOR").get(null);
@@ -134,6 +179,7 @@ final class FullscreenRotationCut {
     // The framework owns final bounds/reparent cleanup. Apply its start state,
     // then immediately finish: no ScreenRotationAnimation is constructed here.
     if(transaction!=null)transaction.apply();
+    applied=true;
     Log.i(TAG,"fullscreen_rotation_cut_applied container="+lease.task+" merged="+(code==2));
    }catch(Throwable e){Log.w(TAG,"fullscreen_rotation_cut_failed container="+lease.task,e);}
    finally{
@@ -143,7 +189,8 @@ final class FullscreenRotationCut {
     }catch(Throwable e){Log.w(TAG,"fullscreen_rotation_cut_finish_failed",e);}finally{finished.recycle();}}
     if(transaction!=null)transaction.close();
     if(info!=null)try{info.getClass().getMethod("releaseAllSurfaces").invoke(info);}catch(Throwable ignored){}
-    MAIN.post(lease::close);
+    final int event=applied?EVENT_APPLIED:EVENT_FAILED;
+    MAIN.post(()->{lease.notifyObserver(event);lease.close();});
    }
    return true;
   }

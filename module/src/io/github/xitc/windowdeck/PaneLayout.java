@@ -15,6 +15,7 @@ final class PaneLayout {
   static final int LEFT_RIGHT=0;
   static final int TOP_BOTTOM=1;
   static final int TOP_RAIL=2;
+  static final int TASKBAR=3;
   static final float TOP_SPLIT=6.5f;
   static final float LEFT_SPLIT=5.4f;
 
@@ -84,11 +85,13 @@ final class PaneLayout {
   }
 
   static int[] addBox(int w,int h,int count,int gap,int sideW,int sideH,int mode){
+    if(mode==TASKBAR)return null;
     if(count>=Caps.MAX_TASKS||count<0||w<=0||h<=0)return null;
     return sideBox(w,h,count,gap,sideW,sideH,mode,Math.max(0,count-1));
   }
 
   static int[] mainBox(int w,int h,int count,int gap,int sideW,int sideH,int mode){
+    if(mode==TASKBAR)return new int[]{0,0,w,Math.max(1,h)};
     int g=Math.max(0,gap);
     int vis=visualCount(count);
     int left=sideInset(g),top=topInset(g),bottom=bottomInset(g),right=sideInset(g);
@@ -103,6 +106,8 @@ final class PaneLayout {
   }
 
   static int[] sideBox(int w,int h,int count,int gap,int sideW,int sideH,int mode,int index){
+    // Park the live surface outside the stage without detaching the embedded task.
+    if(mode==TASKBAR)return new int[]{-2*w,0,w,Math.max(1,h)};
     int g=Math.max(0,gap);
     int sw=fitSideW(w,h,count,g,sideW,sideH,mode);
     int sh=fitSideH(w,h,count,g,sideW,sideH,mode);

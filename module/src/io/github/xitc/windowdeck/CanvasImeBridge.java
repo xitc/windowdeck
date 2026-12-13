@@ -328,6 +328,9 @@ final class CanvasImeBridge {
             main.post(new Runnable() {
                 @Override public void run() {
                     if (expected != session || !WorkbenchActivity.foreground || host == null) return;
+                    // The initial surface can report its full frame after focus was restored.
+                    if (visible && host instanceof WorkbenchActivity)
+                        ((WorkbenchActivity) host).prepareDockIme();
                     wantVisible = Boolean.valueOf(visible); apply(visible);
                 }
             });
@@ -360,13 +363,21 @@ final class CanvasImeBridge {
         }
         try {
             if (!leash.isValid()) { hideHandle(); lastResult = "invalid_leash"; imeLeash = null; return; }
+            boolean docked = host instanceof WorkbenchActivity
+                    && ((WorkbenchActivity) host).layoutMode() == PaneLayout.TASKBAR;
             ImeFloatGeometry pose = null;
             if (visible && host != null && !frame.isEmpty()) {
-                android.graphics.Insets safe = ((WorkbenchActivity) host).contentSystemInsets;
-                pose = ImeFloatGeometry.place(frame.left, frame.top, frame.right, frame.bottom,
-                        display.left, display.top, display.right, display.bottom, leashX, leashY,
-                        Ui.dp(host, 24), rotateWithPrimary(), safe.left, safe.top + Ui.dp(host, 36),
-                        safe.right, safe.bottom, anchorX, anchorY);
+                if (docked) {
+                    if (rotateWithPrimary()) pose = ImeFloatGeometry.rotatedDock(
+                            frame.left, frame.top, frame.right, frame.bottom,
+                            display.left, display.top, display.right, display.bottom, leashX, leashY);
+                } else {
+                    android.graphics.Insets safe = ((WorkbenchActivity) host).contentSystemInsets;
+                    pose = ImeFloatGeometry.place(frame.left, frame.top, frame.right, frame.bottom,
+                            display.left, display.top, display.right, display.bottom, leashX, leashY,
+                            Ui.dp(host, 24), rotateWithPrimary(), safe.left, safe.top + Ui.dp(host, 36),
+                            safe.right, safe.bottom, anchorX, anchorY);
+                }
             }
             try (SurfaceControl.Transaction t = new SurfaceControl.Transaction()) {
             if (pose != null) matrix(t, leash, pose.a, pose.b, pose.c, pose.d);
@@ -378,10 +389,11 @@ final class CanvasImeBridge {
             visibility().invoke(t, leash, Boolean.valueOf(visible));
             t.apply();
             transformed = pose != null;
-            lastResult = pose != null ? "float_submitted" : visible ? "geometry_rejected" : "normal";
-            if (pose != null && handle == null) Log.i(TAG, "canvas_ime_float_applied scale=" + pose.scale + " rotated=" + pose.rotated + " position=" + pose.x + "," + pose.y + " frame=" + frame + " display=" + display);
+            lastResult = !visible ? "normal" : docked ? (pose == null ? "system" : "rotated_dock")
+                    : pose != null ? "float_submitted" : "geometry_rejected";
+            if (!docked && pose != null && handle == null) Log.i(TAG, "canvas_ime_float_applied scale=" + pose.scale + " rotated=" + pose.rotated + " position=" + pose.x + "," + pose.y + " frame=" + frame + " display=" + display);
             }
-            if (pose == null || !frameVisible) hideHandle();
+            if (docked || pose == null || !frameVisible) hideHandle();
             else {
                 if (handle == null) handle = new ImeDragHandle(host);
                 handle.place(pose);

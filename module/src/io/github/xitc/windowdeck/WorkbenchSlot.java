@@ -15,6 +15,7 @@ final class WorkbenchSlot {
  final ComponentName component;
  final String label;
  int taskId=-1,sourceTaskId=-1,sourceUserId=-1,orientationAxis;
+ long activeOrder;
  long pickerSelectionSession;
  Bundle pickerIconOrigin;
  ComponentName activeComponent;
@@ -30,9 +31,9 @@ final class WorkbenchSlot {
  SurfaceControl.Transaction transaction;
  volatile boolean embedded=true;
  SurfaceControl projectedLeash;
- boolean perspectiveApplied;
+ boolean perspectiveApplied,highRateVoted,lifted;
  int leashWrites;
- volatile boolean fullscreenHidden;
+ volatile boolean fullscreenHidden,fullscreenOwned;
  final TaskSurfaceEvidence drawEvidence=new TaskSurfaceEvidence();
  final TaskOrientation taskOrientation=new TaskOrientation();
  final ImmersiveOrientation immersiveOrientation=new ImmersiveOrientation();
@@ -47,7 +48,7 @@ final class WorkbenchSlot {
  int fittedTask=-1,fittedLayer=-1,fittedAxis;
  final Rect fittedBounds=new Rect();
  final Rect resizedBounds=new Rect();
- int resizedTask=-1;
+ int resizedTask=-1,landscapeRectCorrectedTask=-1;
  PreviewCard card;
  ImageView icon;
  RecoveryCover recoveryCover;

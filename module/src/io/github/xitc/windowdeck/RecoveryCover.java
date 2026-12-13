@@ -10,12 +10,14 @@ final class RecoveryCover extends View {
  private Bitmap bitmap;
  private Bitmap backdrop;
  private boolean fullScene;
+ private int fallbackColor=Ui.CHROME;
  private Consumer<Canvas> backdropChrome;
  private final Matrix bitmapMap=new Matrix();
  private final Path outline=new Path();
  private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
  RecoveryCover(Context context){super(context);setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);}
  void setBackdropChrome(Consumer<Canvas> draw){backdropChrome=draw;invalidate();}
+ void setFallbackColor(int color){fallbackColor=color;invalidate();}
  void setBitmap(Bitmap value){bitmap=value;invalidate();}
  void setBackdrop(Bitmap value){
   if(!fullScene||backdrop!=value){fullScene=true;backdrop=value;invalidate();}
@@ -49,7 +51,7 @@ final class RecoveryCover extends View {
   }
   if(backdropChrome!=null)backdropChrome.accept(canvas);
   int save=canvas.save();canvas.clipPath(outline);
-  canvas.drawColor(Ui.CHROME);
+  canvas.drawColor(fallbackColor);
   if(bitmap!=null&&!bitmap.isRecycled())canvas.drawBitmap(bitmap,bitmapMap,paint);
   canvas.restoreToCount(save);
  }

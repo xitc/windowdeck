@@ -26,9 +26,7 @@ import java.util.concurrent.Executor;
 /** Owns hang state for the workbench. The activity is only the nested Host. */
 final class HangPickController {
  interface Host {
-  ValueAnimator addAnimation();
   boolean addExistingTask(Intent request,long pickerSelectionSession);
-  ValueAnimator animation();
   boolean attachTaskEntrance(WorkbenchSlot fresh,boolean replace,boolean hang,Intent request) throws Exception;
   boolean backgroundWorkbench(String reason);
   boolean backgrounded();
@@ -42,8 +40,9 @@ final class HangPickController {
   ContentResolver contentResolver();
   Context context();
   void createWindow(WorkbenchSlot slot);
-  WorkbenchSlot dragging();
   int effectiveMode();
+  boolean entranceCoverActive();
+  String entranceSurfaceKey();
   void fail(Throwable e);
   boolean finishing();
   void fitSurface(WorkbenchSlot s,int width,int height);
@@ -57,12 +56,12 @@ final class HangPickController {
   boolean poseScreenArrival(WorkbenchSlot fresh,boolean fromEdge,boolean hungMain,boolean originalPlus);
   boolean poseReplacementArrival(WorkbenchSlot old,WorkbenchSlot fresh,CardMotion.Pose oldPose,Bitmap oldFrame,boolean fromFullscreen);
   boolean poseScreenArrival(WorkbenchSlot fresh,boolean fromEdge,boolean hungMain,boolean originalPlus,long waitMs);
+  void prepareCoveredRecovery(Runnable mutation);
+  void prepareRecovery(WorkbenchSlot excluded,Runnable mutation);
   void publishState(int count);
   void publishState(int count,int generation,int attempt);
   void queueExistingSwitch(WorkbenchSlot selected,long session);
   void raiseMain();
-  boolean recovering();
-  boolean replacementRetiring();
   void refreshStatus();
   void releaseEntrance();
   void releaseEntranceCoverWhenDrawn();
@@ -70,11 +69,11 @@ final class HangPickController {
   void releaseSlot(WorkbenchSlot s,boolean toFront);
   void releaseSlot(WorkbenchSlot s,boolean toFront,boolean retainPlate);
   void reorderTask(int id,boolean front) throws Exception;
-  ReplacementController<WorkbenchSlot> replacements();
   void restoreContainerFocus();
   void restorePendingTasks();
   void setRecovering(boolean value);
   void showNativePicker(java.util.Set<String> excluded,NativeAppPicker.Selection callback);
+  CanvasStage stage();
   long stateToken();
   boolean stopped();
   int taskId();
@@ -82,9 +81,11 @@ final class HangPickController {
   WorkbenchSlot validate(ComponentName c,WorkbenchSlot replacing) throws Exception;
   WorkbenchSlot validate(ComponentName c,WorkbenchSlot replacing,int user) throws Exception;
   WorkbenchSlot validateSourceTask(int id,int user) throws Exception;
+  WorkbenchSlot validateSourceTask(ActivityManager.RunningTaskInfo task,int user) throws Exception;
   WindowManager windowManager();
   void withEntranceCover(String reason,Runnable action);
   void withEntranceCover(String reason,Bundle pickerOrigin,Runnable action);
+  boolean writeLeashFit(WorkbenchSlot s,SurfaceControl.Transaction t);
   CardMotion.Pose currentPose(WorkbenchSlot s);
  }
 
@@ -92,9 +93,64 @@ final class HangPickController {
  final Handler handler;
  final CanvasBinding rom;
  final LiveContentPump pump;
+ final InteractionArbiter arbiter;
  final Host host;
- HangPickController(Host host,WorkbenchSession session,Handler handler,CanvasBinding rom,LiveContentPump pump){
-  this.host=host;this.session=session;this.handler=handler;this.rom=rom;this.pump=pump;
+ final ReplacementController<WorkbenchSlot> replacements;
+ HangPickController(Host host,WorkbenchSession session,Handler handler,CanvasBinding rom,LiveContentPump pump,InteractionArbiter arbiter){
+  this.host=host;this.session=session;this.handler=handler;this.rom=rom;this.pump=pump;this.arbiter=arbiter;
+  this.replacements=new ReplacementController<>(
+   new ReplacementController.Scheduler(){
+    public void post(Runnable action,long delay){handler.postDelayed(action,delay);}
+    public void remove(Runnable action){handler.removeCallbacks(action);}
+   },new ReplacementController.Host<WorkbenchSlot>(){
+    public void prepare(ReplacementController.Run<WorkbenchSlot> run,Runnable ready){
+     boolean covered=run.mainEntrance&&host.entranceCoverActive();
+     Log.i(TAG,"replace_prepare slot="+run.fresh.id+" was="+run.old.id+" covered="+covered);
+     if(covered)host.prepareCoveredRecovery(ready);else host.prepareRecovery(run.old,ready);
+    }
+    public boolean install(ReplacementController.Run<WorkbenchSlot> run){
+     if(host.closing()||host.stopped()||host.backgrounded()||run.old.released||run.old.pinned||session.slots.indexOf(run.old)!=run.index)return false;
+     session.slots.set(run.index,run.fresh);session.onReplace(run.fresh);host.updateNaturalBounds();host.createWindow(run.fresh);
+     if(replacements.current()!=run)return false;
+     transferCover(run.old,run.fresh);host.layoutCards(false);host.refreshStatus();return true;
+    }
+    public boolean valid(ReplacementController.Run<WorkbenchSlot> run){
+     return !host.closing()&&!host.stopped()&&!host.backgrounded()&&!run.old.released&&!run.old.pinned&&!run.fresh.failed
+      &&session.slots.indexOf(run.fresh)==run.index&&session.primary==run.primary;
+    }
+    public int task(WorkbenchSlot slot){return slot.taskId;}
+    public String surfaceKey(){return host.entranceSurfaceKey();}
+    public void commitFrame(Runnable committed){
+     ReplacementController.Run<WorkbenchSlot> run=replacements.current();
+     if(run!=null&&run.mainEntrance&&host.entranceCoverActive()){
+      // A full-screen cover stays up until ArrivalController commits the arrival pose.
+      handler.post(committed);return;
+     }
+     try(SurfaceControl.Transaction fit=new SurfaceControl.Transaction()){
+      for(WorkbenchSlot s:session.slots)if(!host.writeLeashFit(s,fit))throw new IllegalStateException("Unfitted replacement slot "+s.id);
+      fit.addTransactionCommittedListener((Executor)handler::post,()->{
+       host.stage().getViewTreeObserver().registerFrameCommitCallback(()->handler.post(committed));host.stage().invalidate();
+      });fit.apply();
+     }
+    }
+    public void committed(ReplacementController.Run<WorkbenchSlot> run){commitReplacement(run);}
+    public void rolledBack(ReplacementController.Run<WorkbenchSlot> run,String reason){restoreReplacement(run,reason);}
+    public void failed(Throwable error){Log.w(TAG,"replace_fit_failed",error);}
+   });
+ }
+ boolean replacing(){return replacements.current()!=null;}
+ void cancelReplacement(String reason){if(replacements.current()!=null)replacements.cancel(replacements.current(),reason);}
+ void pokeReplacement(){replacements.poke();}
+ boolean isReplacementFresh(WorkbenchSlot slot){return replacements.current()!=null&&replacements.current().fresh==slot;}
+ boolean bindReplacementTask(WorkbenchSlot slot,int taskId){return isReplacementFresh(slot)&&replacements.bind(replacements.current(),taskId);}
+ void onReplacementInitialized(WorkbenchSlot slot,boolean success){if(isReplacementFresh(slot))replacements.initialize(replacements.current(),success);}
+ void cancelReplacementForSlot(WorkbenchSlot slot,String reason){if(isReplacementFresh(slot))replacements.cancel(replacements.current(),reason);}
+ boolean handleReplacementVanished(WorkbenchSlot s,int task){
+  ReplacementController.Run<WorkbenchSlot> run=replacements.current();
+  if(run==null||(run.fresh!=s&&run.old!=s))return false;
+  if(run.old==s)s.pendingTask=task>=0?task:s.taskId;
+  replacements.cancel(run,run.fresh==s?"new_task_vanished":"old_task_vanished");
+  return true;
  }
 
  private static final String TAG="WindowDeck";
@@ -102,10 +158,16 @@ final class HangPickController {
  final HangShelf hangShelf=new HangShelf();
  final IdentityHashMap<WorkbenchSlot,Rect> hangReturnRects=new IdentityHashMap<>();
  final IdentityHashMap<WorkbenchSlot,int[]> hangReturnBindings=new IdentityHashMap<>();
+ final HashMap<ComponentName,Integer> splashColors=new HashMap<>();
  SwitchMotion<WorkbenchSlot> hangReturnPoses;
  Bitmap hangReplacementFace;
  CardSpace hangReplacementSpace;
  int hangReplacementMode;
+ CardMotion.Pose inPlaceReplacePose;
+ Bitmap inPlaceReplaceFace;
+ CardSpace inPlaceReplaceSpace;
+ int inPlaceReplaceMode;
+ void clearInPlaceReplaceSource(){inPlaceReplacePose=null;inPlaceReplaceFace=null;inPlaceReplaceSpace=null;}
  final Runnable hangWatch=this::watchHang;
  final Runnable hangConsume=this::ensureHangConsumed;
  int hangTask=-1,hangUser=-1,pendingHangFront=-1,hangEntranceGeneration,hangStableId=-1,hangStableHits,hangConsumeTries;
@@ -122,6 +184,10 @@ final class HangPickController {
  int lastHangFocus=-1;
 
 
+ private void syncHangSession(){
+  boolean embed=hanging&&PickerLaunchPolicy.embedBeforeLaunch(hangReplace,hangReplace?false:readOriginalPlus());
+  session.setHangState(hanging,hangReplace,hangStarted,embed);
+ }
  boolean readOriginalPlus(){
   try{
    Bundle answer=host.contentResolver().call(android.net.Uri.parse(BuildIdentity.STATE_URI),HangPlace.PREF,null,null);
@@ -139,12 +205,12 @@ final class HangPickController {
   if(!host.closing()&&!host.stopped()&&!host.backgrounded())host.focusPrimary("add_without_source");
  }
  void hangForReplace(){
-  if(host.closing()||!host.initialized()||host.recovering()||host.replacementRetiring()||host.dragging()!=null||hanging||pendingPickerLaunch!=null||session.slots.isEmpty())return;
+  if(host.closing()||!host.initialized()||arbiter.anyActive(InteractionArbiter.DRAGGING|InteractionArbiter.Kind.RECOVERY.bit()|InteractionArbiter.Kind.REPLACEMENT_RETIRING.bit())||hanging||pendingPickerLaunch!=null||session.slots.isEmpty())return;
   if(session.slots.get(session.primary).pinned){Toast.makeText(host.context(),"请先取消固定",Toast.LENGTH_SHORT).show();return;}
   hangReplace=true;hangForAdd();if(!hanging)hangReplace=false;
  }
  void hangForAdd(){
-  if(host.closing()||!host.initialized()||host.recovering()||host.replacementRetiring()||host.dragging()!=null||hanging||pendingPickerLaunch!=null)return;
+  if(host.closing()||!host.initialized()||arbiter.anyActive(InteractionArbiter.DRAGGING|InteractionArbiter.Kind.RECOVERY.bit()|InteractionArbiter.Kind.REPLACEMENT_RETIRING.bit())||hanging||pendingPickerLaunch!=null)return;
   if(!hangReplace&&session.slots.size()>=Caps.MAX_TASKS){Toast.makeText(host.context(),"最多同时打开五个应用",Toast.LENGTH_SHORT).show();return;}
   host.cancelSwitchPreparation("new_picker");
   clearHangReturnGeometry();
@@ -159,7 +225,7 @@ final class HangPickController {
   Rect[] ends=HangShelf.ends(cards,screen,host.effectiveMode()==PaneLayout.TOP_BOTTOM,screen.height()>screen.width(),Ui.dp(host.context(),20),Ui.dp(host.context(),48));
   ArrayList<WorkbenchSlot> shelfOrder=new ArrayList<>();shelfOrder.add(main);for(WorkbenchSlot s:session.slots)if(s!=main&&s.card!=null)shelfOrder.add(s);
   hangReturnPoses=SwitchMotion.capture(shelfOrder,host::currentPose);
-  if(hangReplace&&HandoffCover.visibleTaskFrame(mainFace)){
+  if(hangReplace&&HandoffCapture.visibleTaskFrame(mainFace)){
    hangReplacementFace=mainFace;hangReplacementSpace=host.cardSpace();hangReplacementMode=host.effectiveMode();
   }
   for(int i=0;i<shelfOrder.size();i++){
@@ -167,8 +233,8 @@ final class HangPickController {
    hangReturnBindings.put(s,new int[]{s.taskId,s.orientationAxis,s.renderBounds.width(),s.renderBounds.height()});
   }
   hanging=true;hangSawHome=false;hangStarted=SystemClock.uptimeMillis();hangTask=-1;hangUser=-1;hangNote=null;hangStableId=-1;hangStableHits=0;handler.removeCallbacks(hangConsume);
-  host.publishState(session.slots.size());
-  if(!host.backgroundWorkbench(hangReplace?"hang_replace":"hang_add")){hanging=false;hangReplace=false;hangShelf.hide();clearHangReturnGeometry();host.publishState(session.slots.size());return;}
+  syncHangSession();host.publishState(session.slots.size());
+  if(!host.backgroundWorkbench(hangReplace?"hang_replace":"hang_add")){hanging=false;hangReplace=false;syncHangSession();hangShelf.hide();clearHangReturnGeometry();host.publishState(session.slots.size());return;}
   handler.removeCallbacks(hangWatch);handler.postDelayed(hangWatch,400);
   Log.i(TAG,"hang_add container="+host.taskId()+" count="+session.slots.size()+" replace="+hangReplace);
  }
@@ -248,7 +314,7 @@ final class HangPickController {
   if(!Boolean.TRUE.equals(rom.canvas.managerMethod("isAppSupportPocketStudio").invoke(rom.manager,launcher,id)))return "unsupported";
   return null;
  }
- Rect screenRect(View view){
+ static Rect screenRect(View view){
   int[] loc=new int[2];view.getLocationOnScreen(loc);
   int w=Math.max(1,Math.round(view.getWidth()*view.getScaleX())),h=Math.max(1,Math.round(view.getHeight()*view.getScaleY()));
   return new Rect(loc[0],loc[1],loc[0]+w,loc[1]+h);
@@ -258,7 +324,7 @@ final class HangPickController {
    finishExistingHang(s,false);return;
   }
   Log.i(TAG,"hang_instance task="+task+" pkg="+pkg+" user="+user+" slots="+session.slots.size());
-  hanging=false;handler.removeCallbacks(hangWatch);handler.removeCallbacks(hangConsume);hangShelf.hide();host.publishState(session.slots.size());
+  hanging=false;syncHangSession();handler.removeCallbacks(hangWatch);handler.removeCallbacks(hangConsume);hangShelf.hide();host.publishState(session.slots.size());
   hangTask=task;hangUser=user;hangConsumeTries=0;Log.i(TAG,"hang_pick task="+task+" pkg="+pkg);
   final int generation=++hangSourceGeneration;final boolean[] finished={false};final long began=SystemClock.uptimeMillis();
   if(hangSourceFrame!=null){hangSourceFrame.recycle();hangSourceFrame=null;}hangSourceTask=-1;
@@ -273,11 +339,11 @@ final class HangPickController {
     frame=(Bitmap)de.robv.android.xposed.XposedHelpers.callMethod(wm,"snapshotTaskForRecents",task);
    }catch(Throwable e){Log.w(TAG,"hang_source_capture_failed task="+task,e);}
    final Bitmap captured=frame;
-   final boolean presented=HandoffCover.visibleTaskFrame(captured);
+   final boolean presented=HandoffCapture.visibleTaskFrame(captured);
    handler.post(()->{
     if(finished[0]||generation!=hangSourceGeneration||host.closing()||hangTask!=task){if(captured!=null)captured.recycle();return;}
     if(!presented){
-     HandoffCover.recycle(captured);
+     HandoffCapture.recycle(captured);
      handler.postDelayed(attempt[0],80);return;
     }
     finished[0]=true;hangSourceFrame=captured;hangSourceTask=task;
@@ -301,7 +367,7 @@ final class HangPickController {
  void restoreFromHang(){
   if(!hanging)return;
   clearHangReturnGeometry();
-  hanging=false;hangReplace=false;handler.removeCallbacks(hangWatch);hangShelf.hide();host.publishState(session.slots.size());
+  hanging=false;hangReplace=false;syncHangSession();handler.removeCallbacks(hangWatch);hangShelf.hide();host.publishState(session.slots.size());
   Log.i(TAG,"hang_restored");bringWorkbenchForward(host::releaseEntranceCoverWhenDrawn);
  }
  void bringWorkbenchForward(){bringWorkbenchForward(null);}
@@ -332,7 +398,7 @@ final class HangPickController {
   String pkg=request.getStringExtra("selectedPackage");
   int user=request.getIntExtra("userId",-1);
   for(WorkbenchSlot s:session.slots)if(!s.released&&s.taskId==task&&s.component.getPackageName().equals(pkg)&&slotUser(s)==user){
-   if(host.recovering()||host.dragging()!=null){Toast.makeText(host.context(),"请等待窗口恢复后再选择",Toast.LENGTH_SHORT).show();return true;}
+   if(arbiter.anyActive(InteractionArbiter.DRAGGING|InteractionArbiter.Kind.RECOVERY.bit())){Toast.makeText(host.context(),"请等待窗口恢复后再选择",Toast.LENGTH_SHORT).show();return true;}
    lastSelectionSession=selectionSession;finishExistingHang(s,true);return true;
   }
   return false;
@@ -341,7 +407,7 @@ final class HangPickController {
   if(host.closing()||!host.initialized())return false;
   PickerLaunchPolicy.Decision decision=pickerSession(request);
   if(decision==PickerLaunchPolicy.Decision.ALREADY_ACCEPTED)return true;
-  if(decision!=PickerLaunchPolicy.Decision.ACCEPT||host.recovering()||host.dragging()!=null||pendingPickerLaunch!=null||host.pendingEntrance()!=null||host.animation()!=null||host.addAnimation()!=null)return false;
+  if(decision!=PickerLaunchPolicy.Decision.ACCEPT||pendingPickerLaunch!=null||arbiter.anyActive(InteractionArbiter.DRAGGING|InteractionArbiter.Kind.RECOVERY.bit()|InteractionArbiter.Kind.PENDING_ENTRANCE.bit()|InteractionArbiter.Kind.LAYOUT_ANIMATION.bit()|InteractionArbiter.Kind.ADD_ANIMATION.bit()))return false;
   Intent launch=request.getParcelableExtra("selectedIntent",Intent.class);
   String pkg=request.getStringExtra("selectedPackage");
   if(launch==null||launch.getComponent()==null||!launch.getComponent().getPackageName().equals(pkg)
@@ -356,9 +422,8 @@ final class HangPickController {
   Log.i(TAG,"picker_launch_user package="+pkg+" requested="+requestedUser+" effective="+user+" slots="+session.slots.size()+" replace="+hangReplace);
   if(!PickerLaunchPolicy.newAppForInstance(hanging,ownerUser,requestedUser,session.slots.size(),hangReplace,pkg,current,users))return false;
   // Recheck stale launcher state before reserving a direct-embed selection.
-  // Returning false replays the original launch once; watchHang retains ownership
-  // of the later fullscreen-to-main transition and the same source task.
-  if(!PickerLaunchPolicy.embedBeforeLaunch(hangReplace,readOriginalPlus())){
+
+  if(!PickerLaunchPolicy.embedBeforeLaunch(hangReplace,hangReplace?false:readOriginalPlus())){
    Log.i(TAG,"picker_launch_fullscreen_recheck package="+pkg+" session="+hangStarted);return false;
   }
   try{
@@ -369,6 +434,8 @@ final class HangPickController {
    if(replaced!=null&&LauncherPickerOrigin.matches(origin,request.getExtras(),launch)){
     fresh.pickerIconOrigin=origin;
     origin.putInt("previewTask",fresh.sourceTaskId);
+    origin.putInt("previewColor",splashColor(launch.getComponent()));
+    Log.i(TAG,"picker_window_origin source="+origin.getString("source")+" bounds="+origin.getParcelable("bounds",Rect.class)+" package="+pkg);
     CardMotion.Pose previous=hangReturnPose(replaced);
     if(previous!=null){
      CardSpace space=hangReplacementSpace!=null?hangReplacementSpace:host.cardSpace();
@@ -381,7 +448,7 @@ final class HangPickController {
    lastSelectionSession=request.getLongExtra("selectionSession",0);
    fresh.pickerSelectionSession=lastSelectionSession;
    pendingPickerLaunch=fresh;pendingPickerReplacement=replaced;
-   hanging=false;hangReplace=false;hangTask=-1;hangUser=-1;pendingHangFront=-1;
+   hanging=false;hangReplace=false;hangTask=-1;hangUser=-1;pendingHangFront=-1;syncHangSession();
    handler.removeCallbacks(hangWatch);handler.removeCallbacks(hangConsume);hangShelf.hide();clearHangSourceFrame();host.publishState(session.slots.size());
    pickerLaunchTimeout=()->{
     if(pendingPickerLaunch!=fresh)return;
@@ -408,19 +475,46 @@ final class HangPickController {
    return false;
   }
  }
+ private int splashColor(ComponentName component){
+  Integer cached=splashColors.get(component);
+  if(cached!=null)return cached;
+  int resolved=Ui.CARD;
+  try{
+   PackageManager pm=host.packageManager();
+   ActivityInfo info=pm.getActivityInfo(component,0);
+   Resources.Theme theme=pm.getResourcesForApplication(info.applicationInfo).newTheme();
+   theme.applyStyle(info.getThemeResource(),true);
+   android.util.TypedValue color=new android.util.TypedValue();
+   for(int attr:new int[]{android.R.attr.windowSplashScreenBackground,android.R.attr.windowBackground}){
+    if(theme.resolveAttribute(attr,color,true)&&color.type>=android.util.TypedValue.TYPE_FIRST_COLOR_INT
+      &&color.type<=android.util.TypedValue.TYPE_LAST_COLOR_INT&&android.graphics.Color.alpha(color.data)==255){resolved=color.data;break;}
+   }
+  }catch(PackageManager.NameNotFoundException|RuntimeException ignored){}
+  splashColors.put(component,resolved);
+  return resolved;
+ }
+ private ActivityManager.RunningTaskInfo findFullscreenTask(String pkg,int user){
+  try{
+   for(Object value:rom.canvas.tasks()){
+    ActivityManager.RunningTaskInfo task=(ActivityManager.RunningTaskInfo)value;
+    if(task.baseActivity!=null&&task.baseActivity.getPackageName().equals(pkg)
+      &&task.getClass().getField("userId").getInt(task)==user
+      &&((Number)task.getClass().getMethod("getWindowingMode").invoke(task)).intValue()==1)return task;
+   }
+  }catch(Throwable e){Log.w(TAG,"fullscreen_task_lookup_failed pkg="+pkg+" user="+user,e);}
+  return null;
+ }
  WorkbenchSlot validatePickerLaunch(Intent launch,WorkbenchSlot replaced,int user) throws Exception {
   ComponentName component=launch.getComponent();
   ActivityInfo info=host.packageManager().getActivityInfo(component,0);
-  if(!info.enabled||!info.exported||!info.applicationInfo.enabled)throw new IllegalArgumentException("桌面入口不可用");
-  WorkbenchSlot fresh=host.validate(component,replaced,user);
-  // Keep an already running external task and its page. Cold starts retain the
-  // original launcher Intent and receive scenario/container options from C17.
-  java.util.List<?> tasks=rom.canvas.tasks();
-  for(Object value:tasks){
-   ActivityManager.RunningTaskInfo task=(ActivityManager.RunningTaskInfo)value;
-   if(task.baseActivity!=null&&task.baseActivity.getPackageName().equals(component.getPackageName())
-     &&task.getClass().getField("userId").getInt(task)==user&&((Integer)task.getClass().getMethod("getWindowingMode").invoke(task))==1){fresh=host.validateSourceTask(task.taskId,user);break;}
-  }
+  android.content.pm.LauncherApps apps=host.context().getSystemService(android.content.pm.LauncherApps.class);
+  // ActivityInfo.enabled reflects the manifest default. Launcher aliases can be enabled per user at runtime.
+  if(!info.exported||apps==null||!apps.isActivityEnabled(component,android.os.UserHandle.getUserHandleForUid(user*100000)))
+   throw new IllegalArgumentException("桌面入口不可用");
+  // Keep an already running external task and its page without querying tasks or validating twice.
+  ActivityManager.RunningTaskInfo existing=findFullscreenTask(component.getPackageName(),user);
+  WorkbenchSlot fresh=existing!=null?host.validateSourceTask(existing,user):host.validate(component,replaced,user);
+  if(fresh.sourceUserId<0)fresh.sourceUserId=user;
   fresh.launchIntent=new Intent(launch).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);return fresh;
  }
  void consumePickerLaunch(){
@@ -441,9 +535,9 @@ final class HangPickController {
  void finishExistingHang(WorkbenchSlot selected,boolean beforeLaunch){
   clearHangReturnGeometry();
   selected.pickerSelectionSession=hangStarted;
-  boolean replacing=hangReplace;hanging=false;hangReplace=false;
+  boolean replacing=hangReplace;hanging=false;hangReplace=false;syncHangSession();
   handler.removeCallbacks(hangWatch);handler.removeCallbacks(hangConsume);hangShelf.hide();
-  int index=session.slots.indexOf(selected);boolean promote=!replacing&&index>=0&&index!=session.primary&&!host.recovering()&&host.dragging()==null&&selected.taskId>=0;
+  int index=session.slots.indexOf(selected);boolean promote=!replacing&&index>=0&&index!=session.primary&&!arbiter.anyActive(InteractionArbiter.DRAGGING|InteractionArbiter.Kind.RECOVERY.bit())&&selected.taskId>=0;
   if(promote)host.queueExistingSwitch(selected,hangStarted);else hangNote=selected.label+" 已在前台启动";
   host.publishState(session.slots.size());
   Log.i(TAG,"hang_existing task="+selected.taskId+" slot="+selected.id+" before_launch="+beforeLaunch+" replace="+replacing+" promote_requested="+promote);
@@ -478,7 +572,7 @@ final class HangPickController {
   Class<?> organizer=Class.forName("android.window.WindowOrganizer");organizer.getMethod("applyTransaction",wct).invoke(organizer.getConstructor().newInstance(),tx);
   Log.i(TAG,"hang_settle container="+container);
  }
- void dismissHang(){if(pickerLaunchTimeout!=null){handler.removeCallbacks(pickerLaunchTimeout);pickerLaunchTimeout=null;}pendingPickerLaunch=null;pendingPickerReplacement=null;hanging=false;hangReplace=false;hangTask=-1;hangUser=-1;hangNote=null;handler.removeCallbacks(hangWatch);handler.removeCallbacks(hangConsume);hangShelf.hide();clearHangReturnGeometry();}
+ void dismissHang(){if(pickerLaunchTimeout!=null){handler.removeCallbacks(pickerLaunchTimeout);pickerLaunchTimeout=null;}pendingPickerLaunch=null;pendingPickerReplacement=null;hanging=false;hangReplace=false;hangTask=-1;hangUser=-1;hangNote=null;syncHangSession();handler.removeCallbacks(hangWatch);handler.removeCallbacks(hangConsume);hangShelf.hide();clearHangReturnGeometry();}
  void consumeHangAdd(){
   if(host.closing())return;
   if(hangNote!=null){Toast.makeText(host.context(),hangNote,Toast.LENGTH_SHORT).show();hangNote=null;}
@@ -486,38 +580,70 @@ final class HangPickController {
   int id=hangTask,user=hangUser;boolean replace=hangReplace;pendingHangFront=id;
   Intent request=new Intent();request.putExtra("windowdeck_add_task_id",id);request.putExtra("windowdeck_add_user_id",user);request.putExtra("windowdeck_container_task_id",host.taskId());request.putExtra("windowdeck_hang_place",!replace);request.putExtra("windowdeck_hang_replace",replace);
   host.addExistingTask(request,hangStarted);
-  if((host.pendingEntrance()!=null&&host.pendingEntrance().sourceTaskId==id)||(host.replacements().current()!=null&&host.replacements().current().fresh.sourceTaskId==id)){hangTask=-1;hangUser=-1;hangReplace=false;Log.i(TAG,"hang_consumed task="+id+" replace="+replace);}
+  if((host.pendingEntrance()!=null&&host.pendingEntrance().sourceTaskId==id)||(replacements.current()!=null&&replacements.current().fresh.sourceTaskId==id)){hangTask=-1;hangUser=-1;hangReplace=false;Log.i(TAG,"hang_consumed task="+id+" replace="+replace);}
   else pendingHangFront=-1;
  }
  void chooseApp(WorkbenchSlot replacing){
-  if(host.closing()||!host.initialized()||host.recovering()||host.dragging()!=null)return;
+  if(host.closing()||!host.initialized()||arbiter.anyActive(InteractionArbiter.DRAGGING|InteractionArbiter.Kind.RECOVERY.bit()|InteractionArbiter.Kind.REPLACEMENT_RETIRING.bit()))return;
   if(replacing!=null&&replacing.pinned){Toast.makeText(host.context(),"请先取消固定",Toast.LENGTH_SHORT).show();return;}
   if(replacing==null&&session.slots.size()>=Caps.MAX_TASKS){Toast.makeText(host.context(),"最多同时打开五个应用",Toast.LENGTH_SHORT).show();return;}
   Set<String> excluded=new HashSet<>();int selfUser=android.os.Process.myUid()/100000;
   for(WorkbenchSlot s:session.slots)excluded.add(s.component.getPackageName()+"/"+(s.sourceUserId>=0?s.sourceUserId:selfUser));
   host.showNativePicker(excluded,(launch,user)->{
-   if(host.closing()||host.recovering()||host.dragging()!=null||(replacing!=null&&replacing.pinned))return;
+   if(host.closing()||arbiter.anyActive(InteractionArbiter.DRAGGING|InteractionArbiter.Kind.RECOVERY.bit()|InteractionArbiter.Kind.REPLACEMENT_RETIRING.bit())||(replacing!=null&&replacing.pinned))return;
    try{
     if(host.stopped()||host.backgrounded()||user<0||launch.getComponent()==null)return;
-    WorkbenchSlot fresh=host.validate(launch.getComponent(),replacing,user);
+    ComponentName component=launch.getComponent();
+    String pkg=component.getPackageName();
+    WorkbenchSlot fresh=null;
+    ActivityManager.RunningTaskInfo existing=findFullscreenTask(pkg,user);
+    if(existing!=null){
+     try{fresh=host.validateSourceTask(existing,user);}
+     catch(Throwable e){Log.w(TAG,"choose_app_reuse_fallback pkg="+pkg+" task="+existing.taskId,e);}
+    }
+    if(fresh==null)fresh=host.validate(component,replacing,user);
     // A clone shares its ComponentName with the owner-user install. Left alone the system
     // matches the already embedded twin and simply moves it onto this card, so the second
     // pick looks like a replacement of the first. Force a separate task instead.
-    boolean twin=false;String pkg=launch.getComponent().getPackageName();
+    boolean twin=false;
     for(WorkbenchSlot s:session.slots)if(s!=replacing&&s.component.getPackageName().equals(pkg)){twin=true;break;}
-    fresh.launchIntent=twin?new Intent(launch).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_MULTIPLE_TASK):new Intent(launch);
+    if(fresh.sourceTaskId<0){
+     fresh.launchIntent=new Intent(launch).addFlags(twin
+       ?Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_MULTIPLE_TASK
+       :Intent.FLAG_ACTIVITY_NEW_TASK);
+    }
     fresh.sourceUserId=user;int index=replacing==null?session.slots.size():session.slots.indexOf(replacing);if(index<0)return;
     host.cancelAnimation();
     if(replacing==null){
-     session.slots.add(fresh);host.publishState(session.slots.size());host.updateNaturalBounds();host.createWindow(fresh);host.layoutCards(false);host.refreshStatus();
+     WorkbenchSlot prevMain=session.slots.isEmpty()?null:session.slots.get(session.primary);
+     session.slots.add(fresh);
+     session.onAdd(prevMain,fresh,session.slots.get(session.primary)==fresh);
+     host.publishState(session.slots.size());host.updateNaturalBounds();host.createWindow(fresh);host.layoutCards(false);host.refreshStatus();
      Log.i(TAG,"add slot="+fresh.id+" count="+session.slots.size());
-    }else prepareReplacement(index,replacing,fresh);
-   }catch(Throwable e){host.fail(e);}
+    }else{
+     clearInPlaceReplaceSource();
+     if(index==session.primary){
+      inPlaceReplacePose=host.currentPose(replacing);
+      inPlaceReplaceFace=hangFace(replacing);
+      inPlaceReplaceSpace=host.cardSpace();
+      inPlaceReplaceMode=host.effectiveMode();
+     }
+     prepareReplacement(index,replacing,fresh);
+    }
+   }catch(IllegalArgumentException e){
+    clearInPlaceReplaceSource();
+    Log.w(TAG,"choose_app_rejected",e);
+    Toast.makeText(host.context(),e.getMessage()!=null?e.getMessage():"无法替换此应用",Toast.LENGTH_SHORT).show();
+   }catch(Throwable e){clearInPlaceReplaceSource();host.fail(e);}
   });
  }
  void prepareReplacement(int index,WorkbenchSlot old,WorkbenchSlot fresh){
-  if(host.recovering()||host.closing()||host.stopped()||host.backgrounded())return;
-  host.replacements().begin(old,fresh,index,session.primary);
+  prepareReplacement(index,old,fresh,false);
+ }
+ void prepareReplacement(int index,WorkbenchSlot old,WorkbenchSlot fresh,boolean mainEntrance){
+  boolean started=!arbiter.isActive(InteractionArbiter.Kind.RECOVERY)&&!host.closing()&&!host.stopped()&&!host.backgrounded()
+    &&replacements.begin(old,fresh,index,session.primary,mainEntrance);
+  if(!started&&!mainEntrance)clearInPlaceReplaceSource();
  }
  void commitReplacement(ReplacementController.Run<WorkbenchSlot> run){
  boolean fullscreenSource=run.fresh.taskId==hangSourceTask&&hangSourceFrame!=null
@@ -527,22 +653,31 @@ final class HangPickController {
    &&(run.fresh.pickerLaunch||fullscreenSource)
    &&hangReplacementSpace!=null&&hangReplacementSpace.same(host.cardSpace())
    &&hangReplacementMode==host.effectiveMode()?hangReturnPose(run.old):null;
+ CardMotion.Pose inPlacePose=!run.mainEntrance&&session.slots.indexOf(run.fresh)==session.primary
+   &&inPlaceReplaceSpace!=null&&inPlaceReplaceSpace.same(host.cardSpace())
+   &&inPlaceReplaceMode==host.effectiveMode()?inPlaceReplacePose:null;
+ Bitmap inPlaceFace=!run.mainEntrance?inPlaceReplaceFace:null;
+ if(!run.mainEntrance)clearInPlaceReplaceSource();
  run.old.quietDetach=true;host.releaseSlot(run.old);host.clearRecoveryCovers();host.setRecovering(false);
- host.publishState(session.slots.size());host.layoutCards(false);host.restoreContainerFocus();
+ host.publishState(session.slots.size());host.restoreContainerFocus();
  if(run.mainEntrance){
   boolean previous=hangReplace;hangReplace=true;
   try{
    if(previousMain!=null&&host.poseReplacementArrival(run.old,run.fresh,previousMain,hangReplacementFace,fullscreenSource)){
     Log.i(TAG,"replace_retirement_prepared old_task="+run.old.taskId+" new_task="+run.fresh.taskId+" fullscreen_source="+fullscreenSource);
    }else if(!host.poseScreenArrival(run.fresh,session.slots.size()>1,false,false)){
-    host.closeEntranceCover("replace_no_pose");clearHangSourceFrame();clearHangReturnGeometry();host.focusPrimary("replace_committed");
+    host.layoutCards(false);host.closeEntranceCover("replace_no_pose");clearHangSourceFrame();clearHangReturnGeometry();host.focusPrimary("replace_committed");
    }
   }
   finally{hangReplace=previous;}
- }else{host.closeEntranceCover("replace_committed");host.focusPrimary("replace_committed");}
+ }else if(inPlacePose!=null&&host.poseReplacementArrival(run.old,run.fresh,inPlacePose,inPlaceFace,false)){
+  host.closeEntranceCover("replace_committed");
+  Log.i(TAG,"replace_inplace_arrival_prepared old_task="+run.old.taskId+" new_task="+run.fresh.taskId+" snapshot="+(inPlaceFace!=null));
+ }else{host.layoutCards(false);host.closeEntranceCover("replace_committed");host.focusPrimary("replace_committed");}
  Log.i(TAG,"replace_committed slot="+run.fresh.id+" was="+run.old.id+" task="+run.fresh.taskId);
  }
  void restoreReplacement(ReplacementController.Run<WorkbenchSlot> run,String reason){
+  if(!run.mainEntrance)clearInPlaceReplaceSource();
   int index=session.slots.indexOf(run.fresh);
   if(index>=0){session.slots.set(index,run.old);session.primary=run.primary;transferCover(run.fresh,run.old);}
   run.fresh.quietDetach=true;host.releaseSlot(run.fresh);host.clearRecoveryCovers();host.setRecovering(false);host.closeEntranceCover("replace_rollback");

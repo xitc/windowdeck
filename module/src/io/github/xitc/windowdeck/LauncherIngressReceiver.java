@@ -59,11 +59,17 @@ public final class LauncherIngressReceiver extends BroadcastReceiver {
   startTask(context,task,user,container,request,done,null);
  }
  static void startFromTile(Context context,int task,int user,int container,Consumer<Boolean> result){
-  startTask(context,task,user,container,null,null,result);
+  startFromTile(context,task,user,container,-1,result);
+ }
+ static void startFromTile(Context context,int task,int user,int container,int sourceRotation,Consumer<Boolean> result){
+  android.os.Bundle extras=null;
+  if(sourceRotation>=0){extras=new android.os.Bundle();extras.putInt("sourceRotation",sourceRotation);}
+  startTask(context,task,user,container,extras,null,result);
  }
  private static void startTask(Context context,int task,int user,int container,android.os.Bundle request,Runnable done,Consumer<Boolean> tileResult){
   String diagnosticId=request==null?null:request.getString(HandoffDiagnostics.ID);
   long released=request==null?0:request.getLong(HandoffDiagnostics.RELEASED);
+  int sourceRotation=request==null?-1:request.getInt("sourceRotation",request.getInt("windowdeck_source_rotation",-1));
   boolean traced=HandoffDiagnostics.valid(diagnosticId,released);
   if(!BUSY.compareAndSet(false,true)){if(done!=null)done.run();if(tileResult!=null)tileResult.accept(false);return;}
   new Thread(()->{
@@ -71,7 +77,7 @@ public final class LauncherIngressReceiver extends BroadcastReceiver {
    boolean success=false;
    try{
     if(container<0){
-     String launchArgs=tileResult!=null?" --tile":traced?" "+diagnosticId+" "+released:"";
+     String launchArgs=tileResult!=null?" --tile "+sourceRotation:traced?" "+diagnosticId+" "+released:"";
      createWorkbench(context,task,user,launchArgs);
      success=true;
      return;
@@ -79,6 +85,7 @@ public final class LauncherIngressReceiver extends BroadcastReceiver {
     // Deliver to the live container. Starting ContainerActivity from outside can
     // create a second task, whose empty instance then replaces the real one.
     String command="am broadcast --user 0 --receiver-foreground -a "+BuildIdentity.APPLICATION_ID+".ADD_TO_LIVE_WORKBENCH -p com.oplus.pscanvas --ei windowdeck_add_task_id "+task+" --ei windowdeck_add_user_id "+user+" --ei windowdeck_container_task_id "+container;
+    if(sourceRotation>=0)command+=" --ei windowdeck_source_rotation "+sourceRotation;
     if(traced)command+=" --es "+HandoffDiagnostics.ID+" "+diagnosticId+" --el "+HandoffDiagnostics.RELEASED+" "+released;
     if(tileResult!=null)command+=" --ez "+FROM_TILE+" true";
     Process process=new ProcessBuilder("su","-c",command).redirectErrorStream(true).start();

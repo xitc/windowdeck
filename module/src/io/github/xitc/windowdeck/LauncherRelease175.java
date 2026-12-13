@@ -145,10 +145,16 @@ final class LauncherRelease175 {
                     if (corner && CornerSwipeHook.endTarget(p.thisObject)) p.setResult(null);
                     return;
                 }
-                int rotation = corner ? CornerSwipeHook.rotation(p.thisObject) : view.getDisplay().getRotation();
+                int rotation = corner ? CornerSwipeHook.rotation(p.thisObject) : CornerSwipeHook.sourceRotation(p.thisObject,view.getDisplay().getRotation());
                 RectF cornerBox = corner ? CornerSwipeHook.releaseBox(p.thisObject) : null;
                 if (portrait != null && (corner || centrePortrait) && rotation == 0 && candidate.container < 0 &&
                         startPortrait(view, p.thisObject, controller, candidate, released, background, cornerBox)) {
+                    if (corner) CornerSwipeHook.handedOff(p.thisObject, released + MotionSpec.COVER_TIMEOUT_MS);
+                    p.setResult(null);
+                    return;
+                }
+                if (portrait != null && (corner || centrePortrait) && rotation == 0 && candidate.container >= 0 &&
+                        startExisting(view, p.thisObject, controller, candidate, released, rotation, corner, cornerBox)) {
                     if (corner) CornerSwipeHook.handedOff(p.thisObject, released + MotionSpec.COVER_TIMEOUT_MS);
                     p.setResult(null);
                     return;
@@ -194,48 +200,97 @@ final class LauncherRelease175 {
         return CompletableFuture.supplyAsync(() -> WorkbenchBackdrop.preparePortrait(context, width, height));
     }
 
+    private static final class ReleasePose {
+        final Object simulator;
+        final Object app;
+        final Rect bounds;
+        final RectF box;
+        final float[] crop;
+        final float radius;
+        ReleasePose(Object simulator, Object app, Rect bounds, RectF box, float[] crop, float radius) {
+            this.simulator = simulator;
+            this.app = app;
+            this.bounds = bounds;
+            this.box = box;
+            this.crop = crop;
+            this.radius = radius;
+        }
+    }
+
+    private ReleasePose readPortraitPose(Object owner, Object controller, int expectedTask, RectF cornerBox) throws Exception {
+        if (portrait.finishDirectionLocked.getBoolean(controller)) return null;
+        Object[] handles = (Object[]) portrait.handles.get(owner);
+        if (handles == null || handles.length != 1 || handles[0] == null) return null;
+        Object simulator = portrait.simulator.get(handles[0]);
+        Object parameters = portrait.parameters.get(handles[0]);
+        Object targets = parameters == null ? null : portrait.targets.get(parameters);
+        Object[] apps = targets == null ? null : (Object[]) portrait.apps.get(targets);
+        if (simulator == null || apps == null || apps.length != 1 || apps[0] == null ||
+                portrait.task.getInt(apps[0]) != expectedTask) return null;
+        if (portrait.adjustedMatrix.get(simulator) != null || portrait.adjustedCrop.getBoolean(simulator) ||
+                portrait.hidden.getBoolean(simulator) || portrait.alpha.getFloat(simulator) != 1f) return null;
+        Rect bounds = (Rect) portrait.bounds.get(apps[0]);
+        if (bounds == null || bounds.left != 0 || bounds.top != 0) return null;
+        RectF box;
+        float[] crop;
+        float radius;
+        if (cornerBox != null) {
+            box = cornerBox;
+            crop = new float[]{0, 0, bounds.width(), bounds.height()};
+            radius = CornerSwipeHook.releaseRadius(owner);
+        } else {
+            Matrix matrix = new Matrix((Matrix) portrait.matrix.get(simulator));
+            Rect rect = new Rect((Rect) portrait.crop.get(simulator));
+            box = new RectF(rect);
+            matrix.mapRect(box);
+            crop = new float[]{rect.left, rect.top, rect.right, rect.bottom};
+            float[] values = new float[9];
+            matrix.getValues(values);
+            if (!PortraitContentGeometry.sourceValid(bounds.width(), bounds.height(), crop,
+                    new float[]{box.left, box.top, box.right, box.bottom}, values)) return null;
+            // The shared pose writer expresses screen radius in units of the maximum leash scale.
+            radius = (Float) portrait.radius.invoke(simulator) * Math.max(values[0], values[4]);
+        }
+        return new ReleasePose(simulator, apps[0], bounds, box, crop, radius);
+    }
+
+    private boolean startExisting(View panel, Object owner, Object controller, SwipeCandidate.Match candidate, long at,
+            int rotation, boolean corner, RectF cornerBox) {
+        try {
+            ReleasePose pose = readPortraitPose(owner, controller, candidate.task, cornerBox);
+            if (pose == null) return false;
+            long ticket = generation;
+            return SwipeReleaseHandoff.startExisting175(panel, candidate, pose.box, pose.radius, rotation, corner, at,
+                    (onFinished, onAborted) -> {
+                        if (ticket != generation) { onAborted.run(); return; }
+                        generation++;
+                        try {
+                            finishHandoff(owner, controller, () -> {
+                                if (same(candidate, CandidateProbe.matchPanelTask(candidate.task))) onFinished.run();
+                                else onAborted.run();
+                            });
+                        } catch (ReflectiveOperationException e) {
+                            Log.w("WindowDeck", "launcher_175_existing_finish_failed", e);
+                            onAborted.run();
+                        }
+                    });
+        } catch (Exception | LinkageError e) {
+            Log.w("WindowDeck", "launcher_175_existing_source_failed", e);
+            return false;
+        }
+    }
+
     private boolean startPortrait(View panel, Object owner, Object controller, SwipeCandidate.Match candidate, long at,
             CompletableFuture<Bitmap> background, RectF cornerBox) {
         SwipeSourceFrame.Capture source = null;
         boolean started = false;
         try {
-            if (portrait.finishDirectionLocked.getBoolean(controller)) return false;
-            Object[] handles = (Object[]) portrait.handles.get(owner);
-            if (handles == null || handles.length != 1 || handles[0] == null) return false;
-            Object simulator = portrait.simulator.get(handles[0]);
-            Object parameters = portrait.parameters.get(handles[0]);
-            Object targets = parameters == null ? null : portrait.targets.get(parameters);
-            Object[] apps = targets == null ? null : (Object[]) portrait.apps.get(targets);
-            if (simulator == null || apps == null || apps.length != 1 || apps[0] == null ||
-                    portrait.task.getInt(apps[0]) != candidate.task) return false;
-            if (portrait.adjustedMatrix.get(simulator) != null || portrait.adjustedCrop.getBoolean(simulator) ||
-                    portrait.hidden.getBoolean(simulator) || portrait.alpha.getFloat(simulator) != 1f) return false;
-            Rect bounds = (Rect) portrait.bounds.get(apps[0]);
-            if (bounds == null || bounds.left != 0 || bounds.top != 0) return false;
-            RectF box;
-            float[] crop;
-            float radius;
-            if (cornerBox != null) {
-                box = cornerBox;
-                crop = new float[]{0, 0, bounds.width(), bounds.height()};
-                radius = CornerSwipeHook.releaseRadius(owner);
-            } else {
-                Matrix matrix = new Matrix((Matrix) portrait.matrix.get(simulator));
-                Rect rect = new Rect((Rect) portrait.crop.get(simulator));
-                box = new RectF(rect);
-                matrix.mapRect(box);
-                crop = new float[]{rect.left, rect.top, rect.right, rect.bottom};
-                float[] values = new float[9];
-                matrix.getValues(values);
-                if (!PortraitContentGeometry.sourceValid(bounds.width(), bounds.height(), crop,
-                        new float[]{box.left, box.top, box.right, box.bottom}, values)) return false;
-                // The shared pose writer expresses screen radius in units of the maximum leash scale.
-                radius = (Float) portrait.radius.invoke(simulator) * Math.max(values[0], values[4]);
-            }
-            source = SwipeSourceFrame.captureTaskLeash((SurfaceControl) portrait.leash.get(apps[0]), bounds, candidate.task);
+            ReleasePose pose = readPortraitPose(owner, controller, candidate.task, cornerBox);
+            if (pose == null) return false;
+            source = SwipeSourceFrame.captureTaskLeash((SurfaceControl) portrait.leash.get(pose.app), pose.bounds, candidate.task);
             if (source == null) return false;
             Object animation = manager.get(owner);
-            started = PortraitRecentsHandoff.start(panel, simulator, controller, candidate, source, box, crop, radius,
+            started = PortraitRecentsHandoff.start(panel, pose.simulator, controller, candidate, source, pose.box, pose.crop, pose.radius,
                     at, null, background, true, () -> true, new PortraitRecentsHandoff.Recents() {
                         public Object active() throws IllegalAccessException { return active.get(animation); }
                         public boolean keepSourceVisible() throws Exception {

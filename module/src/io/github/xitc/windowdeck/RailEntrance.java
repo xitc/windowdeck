@@ -11,7 +11,11 @@ final class RailEntrance {
  }
  static int originX(int[] geometry){return geometry[3]<0?geometry[0]+geometry[3]:0;}
  static float offset(int extent,long elapsed){
-  return -extent*(1-CornerGesture.enterFraction(Math.max(0,Math.min(1,elapsed/(float)DURATION_MS))));
+  return offset(extent,elapsed,DURATION_MS);
+ }
+ static float offset(int extent,long elapsed,long durationMs){
+  long span=durationMs>0?durationMs:DURATION_MS;
+  return -extent*(1-CornerGesture.enterFraction(Math.max(0,Math.min(1,elapsed/(float)span))));
  }
  private RailEntrance(){}
 }

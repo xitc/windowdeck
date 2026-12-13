@@ -69,8 +69,10 @@ final class MainWindowSizePopup {
   y=Math.max(visible.top+margin,Math.min(y,visible.bottom-margin-height));
   FrameLayout root=new FrameLayout(context);root.setClipChildren(false);root.setClipToPadding(false);
   FrameLayout.LayoutParams bounds=new FrameLayout.LayoutParams(width,-2,Gravity.TOP|Gravity.LEFT);
+  MenuEntrance.prepare(chrome,location[0]+anchor.getWidth()/2f-x,y<location[1]);
   bounds.leftMargin=x;bounds.topMargin=y;root.addView(chrome,bounds);
   PopupWindow popup=new PopupWindow(root,dm.widthPixels,dm.heightPixels,true);
+  popup.setAnimationStyle(0);
   popup.setBackgroundDrawable(new ColorDrawable(0));popup.setOutsideTouchable(true);
   popup.setInputMethodMode(PopupWindow.INPUT_METHOD_NOT_NEEDED);
   popup.setWindowLayoutType(WindowManager.LayoutParams.TYPE_APPLICATION_SUB_PANEL);

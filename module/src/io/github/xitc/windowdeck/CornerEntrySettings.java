@@ -12,6 +12,7 @@ import android.util.Log;
 final class CornerEntrySettings {
  static final String PREF="corner_swipe_entry";
  private static volatile boolean enabled;
+ private static volatile Runnable listener;
  private static boolean registered;
  private static final java.util.concurrent.ExecutorService READER=java.util.concurrent.Executors.newSingleThreadExecutor(r->{
   Thread t=new Thread(r,"windowdeck-entry-setting");t.setDaemon(true);return t;
@@ -23,7 +24,9 @@ final class CornerEntrySettings {
   context.getContentResolver().notifyChange(uri(),null);return true;
  }
  static boolean enabled(){return enabled;}
- static synchronized void register(Context context){
+ static synchronized void register(Context context){register(context,null);}
+ static synchronized void register(Context context,Runnable onChange){
+  if(onChange!=null)listener=onChange;
   if(registered||context==null)return;
   Context application=context.getApplicationContext();final Context app=application==null?context:application;
   Handler main=new Handler(Looper.getMainLooper());
@@ -32,7 +35,7 @@ final class CornerEntrySettings {
     Bundle answer=app.getContentResolver().call(uri(),PREF,null,null);
     if(answer==null||!answer.containsKey(PREF))return;
     boolean next=answer.getBoolean(PREF);
-    main.post(()->{if(enabled!=next){enabled=next;CornerSwipeHook.settingChanged();Log.i("WindowDeck","corner_entry_setting enabled="+next);}});
+    main.post(()->{if(enabled!=next){enabled=next;Runnable callback=listener;if(callback!=null)callback.run();Log.i("WindowDeck","corner_entry_setting enabled="+next);}});
    }catch(Exception e){Log.w("WindowDeck","corner_entry_setting_unavailable",e);}
   });
   app.getContentResolver().registerContentObserver(uri(),false,new ContentObserver(main){

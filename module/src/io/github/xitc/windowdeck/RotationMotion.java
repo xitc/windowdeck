@@ -6,7 +6,11 @@ package io.github.xitc.windowdeck;
   *  the resource timeline. Alpha is a function of that fraction, not wall time. */
 final class RotationMotion {
  static final int DURATION_MS=450, ALPHA_MS=200, TIMEOUT_MS=1800;
+ static final long BUFFER_READY_WAIT_MS=180;
  static final float EXIT_SCALE_END=1.25f;
+ static boolean awaitTargetBuffer(boolean bufferMatchesTarget,long waitedMs){
+  return !bufferMatchesTarget&&waitedMs>=0&&waitedMs<BUFFER_READY_WAIT_MS;
+ }
  static float enterDegrees(int turn,float fraction){
   if(turn!=1&&turn!=-1)throw new IllegalArgumentException("quarter turn required");
   if(!Float.isFinite(fraction))throw new IllegalArgumentException("finite progress required");

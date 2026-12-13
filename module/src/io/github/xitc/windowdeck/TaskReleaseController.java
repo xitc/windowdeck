@@ -30,12 +30,15 @@ final class TaskReleaseController {
   boolean backgrounded();
   void cancelAnimation();
   void cancelAnimation(boolean preservePose);
-  void cancelDrag();
-  void abortSideSort(String reason);
-  void cancelSwitchPreparation(String reason);
   int cardRadius(boolean isPrimary);
   void clearProjection(WorkbenchSlot s);
   void clearRecoveryCovers();
+  boolean isClosingSlot(WorkbenchSlot s);
+  boolean closeSideSlot(WorkbenchSlot s,boolean taskGone);
+  boolean closeMainSlot(WorkbenchSlot s,boolean taskGone);
+  boolean exitLastWindow(WorkbenchSlot s,boolean taskGone);
+  void closeWorkbench();
+  Context context();
   boolean closing();
   boolean detachLeashBeforeTransition();
   void fail(Throwable e);
@@ -44,13 +47,14 @@ final class TaskReleaseController {
   int hangTask();
   void layoutCards(boolean animate);
   void layoutCards(boolean animate,SwitchMotion<WorkbenchSlot> source);
+  void prepareRecovery(WorkbenchSlot excluded,Runnable mutation);
+  void publishState(int count);
   boolean recovering();
   Runnable recoveryFinish();
+  void refreshStatus();
   void releasePendingEntrance(WorkbenchSlot s);
   boolean resumed();
-  void removeSlot(WorkbenchSlot s);
-  void removeSlot(WorkbenchSlot s,boolean taskGone);
-  ReplacementController<WorkbenchSlot> replacements();
+  boolean handleReplacementVanished(WorkbenchSlot s,int task);
   boolean rotatePresentation(WorkbenchSlot s);
   void setRecovering(boolean value);
   void setRecoveryFinish(Runnable value);
@@ -60,20 +64,49 @@ final class TaskReleaseController {
   int taskId();
   String taskIds();
   TaskIdentityController.RotationRun taskRotationRun();
+  void updateNaturalBounds();
  }
 
  final WorkbenchSession session;
  final Handler handler;
  final CanvasBinding rom;
+ final InteractionArbiter arbiter;
  final Host host;
- TaskReleaseController(Host host,WorkbenchSession session,Handler handler,CanvasBinding rom){
-  this.host=host;this.session=session;this.handler=handler;this.rom=rom;
+ TaskReleaseController(Host host,WorkbenchSession session,Handler handler,CanvasBinding rom,InteractionArbiter arbiter){
+  this.host=host;this.session=session;this.handler=handler;this.rom=rom;this.arbiter=arbiter;
  }
 
  private static final String TAG="WindowDeck";
 
 
-void detachLeashForTransition(WorkbenchSlot s){
+ void removeSlot(WorkbenchSlot s){removeSlot(s,false);}
+ void removeSlot(WorkbenchSlot s,boolean taskGone){
+  int index=session.slots.indexOf(s);if(index<0||host.closing()||s.released)return;
+  if(taskGone&&host.isClosingSlot(s))return;
+  if(!taskGone&&arbiter.anyActive(InteractionArbiter.DRAG_ABORT_TARGETS|InteractionArbiter.Kind.RECOVERY.bit()))return;
+  if(!taskGone&&s.pinned){Toast.makeText(host.context(),"请先取消固定",Toast.LENGTH_SHORT).show();return;}
+  if(!taskGone||arbiter.isActive(InteractionArbiter.Kind.CLOSE))arbiter.abortDrags("cancel_drag");
+  index=session.slots.indexOf(s);if(index<0||host.closing()||s.released)return;
+  if(session.slots.size()==1){
+   if(!host.exitLastWindow(s,taskGone))host.closeWorkbench();
+   return;
+  }
+  if(index==session.primary){if(host.closeMainSlot(s,taskGone))return;}
+  else if(host.closeSideSlot(s,taskGone))return;
+  host.prepareRecovery(s,()->removeSlotNow(s));
+ }
+ void removeSlotNow(WorkbenchSlot s){
+  int index=session.slots.indexOf(s);if(index<0||host.closing()||s.released)return;
+  host.cancelAnimation();
+  WorkbenchSlot main=session.slots.get(session.primary);
+  WorkbenchSlot nextMain=main==s?session.selectMainSuccessorSlot(index):main;
+  session.slots.remove(index);
+  host.publishState(session.slots.size());
+  session.primary=nextMain==null?0:Math.max(0,session.slots.indexOf(nextMain));
+  if(main==s&&!session.slots.isEmpty())session.touchActive(session.slots.get(session.primary));
+  releaseSlot(s);host.updateNaturalBounds();host.layoutCards(false);host.refreshStatus();restoreContainerFocus();Log.i(TAG,"remove slot="+s.id+" task="+s.taskId+" count="+session.slots.size()+" primary="+session.primary);
+ }
+ void detachLeashForTransition(WorkbenchSlot s){
   if(s.surface==null||rom.taskLeash==null)return;
   try{
    SurfaceControl leash=(SurfaceControl)rom.taskLeash.get(s.surface);
@@ -89,7 +122,7 @@ void releaseSlot(WorkbenchSlot s){releaseSlot(s,false);}
   releaseSlot(s,toFront,false);
  }
  void releaseSlot(WorkbenchSlot s,boolean toFront,boolean retainPlate){
-  host.abortSideSort("task_release");
+  arbiter.abort(InteractionArbiter.Kind.SIDE_SORT,"task_release");
   if(host.taskRotationRun()!=null&&host.taskRotationRun().slot==s)host.finishTaskRotation(host.taskRotationRun(),"released");
   if(s.released)return;
   s.drawEvidence.invalidate();
@@ -229,31 +262,28 @@ void releaseSlot(WorkbenchSlot s){releaseSlot(s,false);}
   Class<?> organizer=Class.forName("android.window.WindowOrganizer");
   organizer.getMethod("applyTransaction",wct).invoke(organizer.getConstructor().newInstance(),tx);
  }
- void releaseWindows(){if(host.replacements().current()!=null)host.replacements().cancel(host.replacements().current(),"release");host.cancelSwitchPreparation("release");host.clearRecoveryCovers();host.cancelDrag();host.cancelAnimation();handler.removeCallbacksAndMessages(null);for(WorkbenchSlot s:new ArrayList<>(session.slots))releaseSlot(s);}
+ void releaseWindows(){arbiter.abort(InteractionArbiter.Kind.REPLACEMENT,"release");arbiter.abort(InteractionArbiter.Kind.SWITCH_PREP,"release");host.clearRecoveryCovers();arbiter.abortDrags("cancel_drag");host.cancelAnimation();handler.removeCallbacksAndMessages(null);for(WorkbenchSlot s:new ArrayList<>(session.slots))releaseSlot(s);}
  void onEmbeddedTaskVanished(WorkbenchSlot s,int task){
-  if(host.replacements().current()!=null&&(host.replacements().current().fresh==s||host.replacements().current().old==s)){
-   ReplacementController.Run<WorkbenchSlot> run=host.replacements().current();if(run.old==s)s.pendingTask=task>=0?task:s.taskId;
-   host.replacements().cancel(run,run.fresh==s?"new_task_vanished":"old_task_vanished");return;
-  }
+  if(host.handleReplacementVanished(s,task))return;
   if(host.closing()||s.released||session.slots.isEmpty())return;
   // Root back detaches the primary task. Keep the group and show the launcher.
   if(session.slots.get(session.primary)==s){
    int kept=task>=0?task:s.taskId;
-   if(kept<0){host.removeSlot(s,true);return;}
+   if(kept<0){removeSlot(s,true);return;}
    Log.i(TAG,"back_keep_group slot="+s.id+" task="+kept+" container="+host.taskId());
    if(!host.resumed()||host.backgrounded()||host.stopped()){s.pendingTask=kept;return;}
    if(host.backgroundWorkbench("primary_vanished")){s.pendingTask=kept;return;}
-   if(taskExists(kept))rebindEmbedded(s,kept);else host.removeSlot(s,true);
+   if(taskExists(kept))rebindEmbedded(s,kept);else removeSlot(s,true);
    return;
   }
-  host.removeSlot(s,true);
+  removeSlot(s,true);
  }
  void restorePendingTasks(){
   if(!host.resumed()||host.closing()||host.stopped()||host.backgrounded()||host.hangTask()>=0)return;
   for(WorkbenchSlot s:new ArrayList<>(session.slots)){
    if(s.pendingTask<0||s.released)continue;
    int id=s.pendingTask;s.pendingTask=-1;
-   if(taskExists(id))rebindEmbedded(s,id);else host.removeSlot(s,true);
+   if(taskExists(id))rebindEmbedded(s,id);else removeSlot(s,true);
   }
  }
  boolean taskExists(int id){

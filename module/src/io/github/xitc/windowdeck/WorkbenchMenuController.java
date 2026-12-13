@@ -23,131 +23,71 @@ import java.lang.reflect.*;
 import java.util.*;
 import java.util.concurrent.Executor;
 
-/** Owns menu state for the workbench. The activity is only the nested Host. */
+/** Owns primary menu, size slider, pin toggle, and modal popup tracking. */
 final class WorkbenchMenuController {
  interface Host {
   Activity activity();
-  ValueAnimator addAnimation();
-  boolean backReady();
   boolean backgrounded();
-  boolean replacementRetiring();
   void cancelAnimation();
-  void abortSideSort(String reason);
-  boolean sideSortActive();
-  void cancelAnimation(boolean preservePose);
   CardLayout.Result cardGeometry();
   void chooseApp(WorkbenchSlot replacing);
-  void closeWorkbench();
   boolean closing();
   Context context();
   void exitToFullscreen();
-  void fitSurface(WorkbenchSlot s,int width,int height);
   boolean focusPrimary(String reason);
-  void hangForReplace();
   boolean initialized();
-  void inputRole(WorkbenchSlot s,boolean isPrimary);
   void layoutCards(boolean animate);
-  void layoutCards(boolean animate,SwitchMotion<WorkbenchSlot> source);
   int layoutMode();
-  LayoutSwitchVisuals layoutSwitchVisuals();
   int mainWindowPercent();
   ControlDots more();
-  WorkbenchSlot pendingEntrance();
-  void promote(int index);
-  void publishState(int count);
-  void publishState(int count,int generation,int attempt);
-  void refreshStatus();
-  void releaseSlot(WorkbenchSlot s);
-  void releaseSlot(WorkbenchSlot s,boolean toFront);
-  void releaseSlot(WorkbenchSlot s,boolean toFront,boolean retainPlate);
+  void removeSlot(WorkbenchSlot s);
   Resources resources();
-  void restoreContainerFocus();
   void scheduleLayout();
-  boolean screenArrival();
   void setMainWindowPercent(int value);
   CanvasStage stage();
   boolean stopped();
-  boolean switching();
-  int taskId();
-  TaskIdentityController.RotationRun taskRotationRun();
+  boolean resumed();
   void toggleLayout();
+  void toggleTaskbar();
+  void hideTaskbar();
+  boolean dockRotated();
   boolean sideOnRight();
   void toggleSidePosition();
-  void updateNaturalBounds();
+  void pinGroupShortcut();
   Window window();
-  WindowManager windowManager();
  }
 
  final WorkbenchSession session;
  final Handler handler;
  final CanvasBinding rom;
+ final InteractionArbiter arbiter;
  final Host host;
- WorkbenchMenuController(Host host,WorkbenchSession session,Handler handler,CanvasBinding rom){
-  this.host=host;this.session=session;this.handler=handler;this.rom=rom;
+ WorkbenchMenuController(Host host,WorkbenchSession session,Handler handler,CanvasBinding rom,InteractionArbiter arbiter){
+  this.host=host;this.session=session;this.handler=handler;this.rom=rom;this.arbiter=arbiter;
  }
 
  private static final String TAG="WindowDeck";
 
- final java.util.HashMap<Integer,Boolean> contentLight=new java.util.HashMap<>();
- Object controlBarCallback;
- boolean captionAttached;
  PopupWindow primaryPopup;
  int modalWindows;
  WorkbenchSlot dragging;
- boolean recovering;
- Runnable recoveryFinish;
 
 
  void togglePin(WorkbenchSlot s){
+  if(arbiter.anyActive(InteractionArbiter.DRAG_ABORT_TARGETS|InteractionArbiter.Kind.RECOVERY.bit()))return;
   if(!s.pinned)for(WorkbenchSlot other:session.slots)if(other.pinned){Toast.makeText(host.context(),"请先取消固定 "+other.label,Toast.LENGTH_SHORT).show();return;}
   host.cancelAnimation();s.pinned=!s.pinned;host.layoutCards(false);Log.i(TAG,"pin slot="+s.id+" pinned="+s.pinned);
  }
- void removeSlot(WorkbenchSlot s){removeSlot(s,false);}
- void removeSlot(WorkbenchSlot s,boolean taskGone){
-  int index=session.slots.indexOf(s);if(index<0||host.closing()||s.released)return;
-  if(!taskGone&&(host.sideSortActive()||recovering||dragging!=null))return;
-  if(!taskGone&&s.pinned){Toast.makeText(host.context(),"请先取消固定",Toast.LENGTH_SHORT).show();return;}
-  cancelDrag();
-  if(session.slots.size()==1){host.closeWorkbench();return;}
-  prepareRecovery(s,()->removeSlotNow(s));
- }
- void removeSlotNow(WorkbenchSlot s){
-  int index=session.slots.indexOf(s);if(index<0||host.closing()||s.released)return;
-  host.cancelAnimation();WorkbenchSlot main=session.slots.get(session.primary);session.slots.remove(index);host.publishState(session.slots.size());session.primary=main==s?Math.min(index,session.slots.size()-1):session.slots.indexOf(main);
-  host.releaseSlot(s);host.updateNaturalBounds();host.layoutCards(false);host.refreshStatus();host.restoreContainerFocus();Log.i(TAG,"remove slot="+s.id+" task="+s.taskId+" count="+session.slots.size());
- }
- void prepareRecovery(WorkbenchSlot excluded,Runnable mutation){
-  host.abortSideSort("recovery");
-  host.cancelAnimation();recovering=true;
-  for(int i=0;i<session.slots.size();i++){
-   WorkbenchSlot active=session.slots.get(i);host.inputRole(active,i==session.primary);
-   if(active.released||active.surface==null)continue;
-   if(active.recoveryCover==null){
-    RecoveryCover cover=new RecoveryCover(host.context());
-
-    try{Method snapshot=rom.viewApi.getDeclaredMethod("getSnapBitMap",boolean.class);snapshot.setAccessible(true);
-     Bitmap bitmap=(Bitmap)snapshot.invoke(active.surface,false);if(bitmap!=null)cover.setBitmap(bitmap);
-     Log.i(TAG,"recovery_cover slot="+active.id+" snapshot="+(bitmap!=null));
-    }catch(Throwable e){Log.w(TAG,"recovery_snapshot_unavailable slot="+active.id,e);}
-    active.recoveryCover=cover;active.card.addView(cover,1,new FrameLayout.LayoutParams(active.renderBounds.width(),active.renderBounds.height()));
-    host.fitSurface(active,active.card.getWidth(),active.card.getHeight());
-   }
-  }
-  // Submit the opaque covers before moveTaskToBack can hide sibling task leashes.
-  host.stage().getViewTreeObserver().registerFrameCommitCallback(()->handler.post(()->{if(!host.closing())mutation.run();}));host.stage().invalidate();
- }
- void clearRecoveryCovers(){
-  for(WorkbenchSlot active:session.slots)if(active.recoveryCover!=null){active.recoveryCover.setBitmap(null);active.card.removeView(active.recoveryCover);active.recoveryCover=null;}
- }
- void cancelDrag(){host.abortSideSort("cancel_drag");if(dragging!=null){WorkbenchSlot old=dragging;dragging=null;if(old.card!=null)old.card.resetGesture();}}
+ void clearLegacyDrag(){if(dragging!=null){WorkbenchSlot old=dragging;dragging=null;if(old.card!=null)old.card.resetGesture();}}
+ void cancelDrag(){arbiter.abortDrags("cancel_drag");}
  boolean beginDrag(WorkbenchSlot s){
-  if(host.sideSortActive()||host.closing()||recovering||host.switching()||dragging!=null||s.released||s.pinned||session.slots.indexOf(s)==session.primary||s.taskId<0)return false;
+  if(arbiter.anyActive(InteractionArbiter.Kind.SIDE_SORT.bit()|InteractionArbiter.Kind.RECOVERY.bit()|InteractionArbiter.Kind.LAYOUT_ANIMATION.bit()|InteractionArbiter.Kind.LEGACY_DRAG.bit())||host.closing()||s.released||s.pinned||session.slots.indexOf(s)==session.primary||s.taskId<0)return false;
   dragging=s;Log.i(TAG,"drag_start slot="+s.id);return true;
  }
  void finishDrag(WorkbenchSlot s,boolean commit){
   if(dragging!=s)return;dragging=null;
   Log.i(TAG,"drag_end slot="+s.id+" commit="+commit);
-  if(commit)removeSlot(s);
+  if(commit)host.removeSlot(s);
  }
  void dismissPrimaryMenu(){PopupWindow popup=primaryPopup;primaryPopup=null;if(popup!=null&&popup.isShowing())popup.dismiss();}
  Runnable trackPrimaryPopup(PopupWindow popup){
@@ -162,20 +102,81 @@ final class WorkbenchMenuController {
   popup.setOnDismissListener(finish::run);modalWindows++;
   return finish;
  }
- Runnable trackPickerPopup(PopupWindow popup){
+ Runnable trackPickerPopup(PopupWindow popup){return trackPickerPopup(popup,()->true);}
+ Runnable trackPickerPopup(PopupWindow popup,java.util.function.BooleanSupplier restoreFocus){
   primaryPopup=popup;
   boolean[] dismissed={false};
   Runnable finish=()->{
    if(dismissed[0])return;dismissed[0]=true;
    if(primaryPopup==popup)primaryPopup=null;
-   modalWindows=Math.max(0,modalWindows-1);handler.post(()->host.focusPrimary("menu_dismiss"));
+   modalWindows=Math.max(0,modalWindows-1);
+   if(restoreFocus==null||restoreFocus.getAsBoolean())handler.post(()->host.focusPrimary("menu_dismiss"));
   };
   popup.setOnDismissListener(finish::run);modalWindows++;
   return finish;
  }
- void primaryMenu(){
-  if(host.sideSortActive())return;
-  if(host.taskRotationRun()!=null||host.closing()||recovering||host.replacementRetiring()||dragging!=null||session.slots.isEmpty()||host.more()==null||host.more().getVisibility()!=View.VISIBLE||host.stage()==null||host.stage().getWidth()<=0)return;
+ private PopupWindow dockPopup;
+ void dismissDockMenu(){
+  if(dockPopup!=null&&primaryPopup==dockPopup)dismissPrimaryMenu();
+ }
+ void dockClose(WorkbenchSlot target,View anchor){
+  if(target.released||!session.slots.contains(target))return;
+  dockMenu(anchor,new String[]{"关闭"},new int[]{MenuChrome.CLOSE},which->{
+   if(session.layoutMode!=PaneLayout.TASKBAR||target.released||!session.slots.contains(target)||host.closing())return;
+   host.hideTaskbar();
+   host.removeSlot(target);
+  });
+ }
+ private void dockMenu(View anchor,String[] labels,int[] glyphs,java.util.function.IntConsumer action){
+  if(primaryPopup!=null||!anchor.isAttachedToWindow()||!host.resumed()||host.closing())return;
+  boolean rotated=host.dockRotated(),night=MenuChrome.night(host.context());
+  Context context=MenuChrome.themed(host.context(),night);
+  int color=night?ControlBarMetrics.MENU_TEXT_NIGHT:ControlBarMetrics.MENU_TEXT;
+  int span=rotated?host.stage().getHeight():host.stage().getWidth();
+  int depth=rotated?host.stage().getWidth():host.stage().getHeight();
+  int margin=Ui.dp(context,10),width=Math.min(span-2*margin,Ui.dp(context,labels.length==1?136:196));
+  int[] loc=new int[2];anchor.getLocationOnScreen(loc);
+  int center=rotated?loc[1]+anchor.getHeight()/2:loc[0]+anchor.getWidth()/2;
+  int bottom=rotated?loc[0]+anchor.getWidth():depth-loc[1];
+  if(width<=0||depth<=bottom+margin)return;
+  FrameLayout root=new FrameLayout(context);
+  root.setOnClickListener(v->dismissDockMenu());
+  FrameLayout surface=new FrameLayout(context);
+  if(rotated)surface.setRotation(90);
+  root.addView(surface,new FrameLayout.LayoutParams(span,depth,Gravity.CENTER));
+  LinearLayout rows=new LinearLayout(context);
+  rows.setOrientation(LinearLayout.VERTICAL);
+  PopupWindow popup=new PopupWindow(root,host.stage().getWidth(),host.stage().getHeight(),true);
+  for(int i=0;i<labels.length;i++){
+   int index=i;
+   rows.addView(MenuChrome.row(context,labels[i],glyphs[i],color,false,v->{
+    if(primaryPopup!=popup||!anchor.isAttachedToWindow()||!host.resumed())return;
+    dismissPrimaryMenu();
+    action.accept(index);
+   }),new LinearLayout.LayoutParams(-1,-2));
+  }
+  View panel=MenuChrome.panel(rows,night);
+  panel.setClickable(true);
+  FrameLayout.LayoutParams bounds=new FrameLayout.LayoutParams(width,-2,Gravity.BOTTOM|Gravity.LEFT);
+  bounds.leftMargin=DockMotion.menuStart(center,span,width,margin);
+  bounds.bottomMargin=bottom+margin;
+  surface.addView(panel,bounds);
+  popup.setClippingEnabled(false);
+  popup.setIsLaidOutInScreen(true);
+  popup.setBackgroundDrawable(new ColorDrawable(0));
+  popup.setInputMethodMode(PopupWindow.INPUT_METHOD_NOT_NEEDED);
+  popup.setWindowLayoutType(WindowManager.LayoutParams.TYPE_APPLICATION_SUB_PANEL);
+  dockPopup=popup;
+  Runnable finish=trackPrimaryPopup(popup);
+  popup.setOnDismissListener(()->{if(dockPopup==popup)dockPopup=null;finish.run();});
+  try{popup.showAtLocation(host.stage(),Gravity.TOP|Gravity.LEFT,0,0);}
+  catch(WindowManager.BadTokenException e){dockPopup=null;finish.run();Log.w(TAG,"dock_popup_failed",e);}
+ }
+ void primaryMenu(){primaryMenu(null);}
+ void primaryMenu(View anchor){
+  boolean taskbar=host.layoutMode()==PaneLayout.TASKBAR;
+  if(taskbar!=(anchor!=null))return;
+  if(arbiter.anyActive(InteractionArbiter.Kind.SIDE_SORT.bit()|InteractionArbiter.Kind.TASK_ROTATION.bit()|InteractionArbiter.Kind.RECOVERY.bit()|InteractionArbiter.Kind.LEGACY_DRAG.bit()|InteractionArbiter.Kind.REPLACEMENT_RETIRING.bit())||host.closing()||session.slots.isEmpty()||(!taskbar&&(host.more()==null||host.more().getVisibility()!=View.VISIBLE))||host.stage()==null||host.stage().getWidth()<=0)return;
   dismissPrimaryMenu();
   WorkbenchSlot main=session.slots.get(session.primary);
   CardLayout.Result geometry=host.cardGeometry();
@@ -186,16 +187,35 @@ final class WorkbenchMenuController {
   int width=ControlBarMetrics.menuWidth(host.resources().getDisplayMetrics().density);
   Context menuContext=MenuChrome.themed(host.context(),night);
   boolean sidePosition=host.layoutMode()==PaneLayout.LEFT_RIGHT;
-  String[] items=sidePosition?new String[]{"全屏","切换布局","替换应用","关闭",host.sideOnRight()?"侧窗移至左侧":"侧窗移至右侧"}:
-    new String[]{"全屏","切换布局","替换应用","关闭"};
-  int[] glyphs=sidePosition?new int[]{MenuChrome.FULLSCREEN,MenuChrome.LAYOUT,MenuChrome.REPLACE,MenuChrome.CLOSE,MenuChrome.LAYOUT}:
-    new int[]{MenuChrome.FULLSCREEN,MenuChrome.LAYOUT,MenuChrome.REPLACE,MenuChrome.CLOSE};
+  boolean canPinShortcut=session.slots.size()>=ShortcutGroup.MIN_APPS;
+  ArrayList<String> itemList=new ArrayList<>(6);
+  ArrayList<Integer> glyphList=new ArrayList<>(6);
+  ArrayList<Integer> actionList=new ArrayList<>(6);
+  itemList.add("全屏");glyphList.add(MenuChrome.FULLSCREEN);actionList.add(0);
+  if(!taskbar){itemList.add("切换布局");glyphList.add(MenuChrome.LAYOUT);actionList.add(1);}
+  itemList.add(taskbar?"返回原布局":"任务栏布局");glyphList.add(MenuChrome.LAYOUT);actionList.add(6);
+  itemList.add("替换应用");glyphList.add(MenuChrome.REPLACE);actionList.add(2);
+  if(sidePosition){itemList.add(host.sideOnRight()?"侧窗移至左侧":"侧窗移至右侧");glyphList.add(MenuChrome.LAYOUT);actionList.add(4);}
+  if(canPinShortcut){itemList.add("添加到桌面");glyphList.add(MenuChrome.SHORTCUT);actionList.add(5);}
+  if(!taskbar){itemList.add("关闭");glyphList.add(MenuChrome.CLOSE);actionList.add(3);}
+  String[] items=itemList.toArray(new String[0]);
+  int[] glyphs=new int[glyphList.size()];
+  for(int i=0;i<glyphs.length;i++)glyphs[i]=glyphList.get(i);
   java.util.function.IntConsumer action=which->{
-   if(which<0||which>=items.length)return;
+   if(which<0||which>=actionList.size())return;
    dismissPrimaryMenu();
-   if(host.closing()||recovering||host.replacementRetiring()||dragging!=null||session.slots.isEmpty()||session.slots.get(session.primary)!=main)return;
-   if(which==0)host.exitToFullscreen();else if(which==1)host.toggleLayout();else if(which==2)host.hangForReplace();else if(which==3)removeSlot(main);else host.toggleSidePosition();
+   if(host.closing()||arbiter.anyActive(InteractionArbiter.Kind.RECOVERY.bit()|InteractionArbiter.Kind.REPLACEMENT_RETIRING.bit())||dragging!=null||session.slots.isEmpty()||session.slots.get(session.primary)!=main)return;
+   if(taskbar)host.hideTaskbar();
+   int code=actionList.get(which);
+   if(code==0)host.exitToFullscreen();
+   else if(code==1)host.toggleLayout();
+   else if(code==6)host.toggleTaskbar();
+   else if(code==2)host.chooseApp(main);
+   else if(code==3)host.removeSlot(main);
+   else if(code==4)host.toggleSidePosition();
+   else if(code==5)host.pinGroupShortcut();
   };
+  if(taskbar){dockMenu(anchor,items,glyphs,action);return;}
   int[] loc=new int[2];host.stage().getLocationOnScreen(loc);
   android.util.DisplayMetrics dm=host.resources().getDisplayMetrics();
   int anchorX=loc[0]+card[0]+card[2]/2;
@@ -230,8 +250,10 @@ final class WorkbenchMenuController {
   chrome.setClickable(true);
   FrameLayout.LayoutParams menuBounds=new FrameLayout.LayoutParams(width,-2,Gravity.TOP|Gravity.LEFT);
   menuBounds.leftMargin=x;menuBounds.topMargin=y;
+  MenuEntrance.prepare(chrome,anchorX-x,false);
   popupRoot.addView(chrome,menuBounds);
   PopupWindow popup=new PopupWindow(popupRoot,dm.widthPixels,dm.heightPixels,true);popup.setOutsideTouchable(true);popup.setElevation(0);
+  popup.setAnimationStyle(0);
   popup.setClippingEnabled(false);popup.setIsLaidOutInScreen(true);
   popup.setInputMethodMode(PopupWindow.INPUT_METHOD_NOT_NEEDED);
   popup.setBackgroundDrawable(new ColorDrawable(0));
@@ -240,10 +262,8 @@ final class WorkbenchMenuController {
   try{popup.showAtLocation(host.window().getDecorView(),Gravity.TOP|Gravity.LEFT,0,0);Log.i(TAG,"primary_menu_open native=false x="+x+" y="+y+" night="+night);}
   catch(Throwable e){popup.dismiss();finish.run();Log.w(TAG,"primary_menu_failed",e);}
  }
- void showWorkbenchDialog(AlertDialog dialog){modalWindows++;dialog.setOnDismissListener(d->{modalWindows=Math.max(0,modalWindows-1);handler.post(()->host.focusPrimary("dialog_dismiss"));});dialog.show();}
- String layoutLabel(){return host.layoutMode()==PaneLayout.TOP_BOTTOM?"上下":"左右";}
  void primarySizeSlider(){
-  if(!host.backReady()||host.pendingEntrance()!=null||host.screenArrival()||host.addAnimation()!=null||host.more()==null||host.more().getVisibility()!=View.VISIBLE||host.stage()==null||!host.stage().isShown())return;
+  if(!host.resumed()||host.closing()||host.stopped()||host.backgrounded()||session.slots.isEmpty()||arbiter.anyActive(InteractionArbiter.BACK_READY_BLOCKERS|InteractionArbiter.Kind.PENDING_ENTRANCE.bit()|InteractionArbiter.Kind.ARRIVAL.bit()|InteractionArbiter.Kind.ADD_ANIMATION.bit())||host.more()==null||host.more().getVisibility()!=View.VISIBLE||host.stage()==null||!host.stage().isShown())return;
   dismissPrimaryMenu();WorkbenchSlot main=session.slots.get(session.primary);
   final PopupWindow[] owned={null};boolean[] finished={false};
   Runnable finish=()->{
@@ -252,7 +272,7 @@ final class WorkbenchMenuController {
    modalWindows=Math.max(0,modalWindows-1);handler.post(()->host.focusPrimary("size_slider_dismiss"));
   };
   PopupWindow popup=MainWindowSizePopup.create(host.activity(),host.more(),host.mainWindowPercent(),percent->{
-   if(host.closing()||host.stopped()||host.backgrounded()||recovering||host.switching()||host.taskRotationRun()!=null||host.screenArrival()||session.slots.isEmpty()||session.slots.get(session.primary)!=main)return false;
+   if(host.closing()||host.stopped()||host.backgrounded()||arbiter.anyActive(InteractionArbiter.Kind.RECOVERY.bit()|InteractionArbiter.Kind.LAYOUT_ANIMATION.bit()|InteractionArbiter.Kind.TASK_ROTATION.bit()|InteractionArbiter.Kind.ARRIVAL.bit())||session.slots.isEmpty()||session.slots.get(session.primary)!=main)return false;
    if(host.mainWindowPercent()!=percent){host.setMainWindowPercent(percent);host.scheduleLayout();}
    return true;
   },percent->MainWindowSettings.write(host.context(),percent),finish);
@@ -266,85 +286,5 @@ final class WorkbenchMenuController {
   host.setMainWindowPercent(value);dismissPrimaryMenu();
   Log.i(TAG,"main_window_percent="+value);
   if(host.initialized()&&!host.closing()&&host.stage()!=null)host.scheduleLayout();
- }
- boolean primaryLightContent(){
-  if(!session.slots.isEmpty()&&session.primary>=0&&session.primary<session.slots.size()){
-   Boolean known=contentLight.get(session.slots.get(session.primary).taskId);
-   if(known!=null)return known;
-  }
-  return !MenuChrome.night(host.context());
- }
- void onContentLight(int taskId,boolean light){
-  contentLight.put(taskId,light);
-  Log.i(TAG,"control_bar_light task="+taskId+" light="+light);
-  if(!session.slots.isEmpty()&&session.primary>=0&&session.primary<session.slots.size()&&session.slots.get(session.primary).taskId==taskId)layoutCaption();
- }
- void registerControlBarLight(){
-  if(controlBarCallback!=null)return;
-  try{
-   Class<?> mgrCls=CanvasContract.require().manager;
-   Object mgr=mgrCls.getMethod("getInstance").invoke(null);
-   Class<?> face=Class.forName(CanvasContract.WINDOW_MANAGER+"$IEmbeddedWindowCallback");
-   Object callback=Proxy.newProxyInstance(face.getClassLoader(),new Class[]{face},(proxy,method,args)->{
-    if(method.getDeclaringClass()==Object.class){
-     if("equals".equals(method.getName()))return proxy==args[0];
-     if("hashCode".equals(method.getName()))return System.identityHashCode(proxy);
-     if("toString".equals(method.getName()))return "WindowDeckControlBar";
-    }
-    if("notifyCanvasUpdateControlBar".equals(method.getName())&&args!=null&&args.length>=2&&args[0]!=null){
-     int taskId=args[0].getClass().getField("taskId").getInt(args[0]);
-     boolean light=Boolean.TRUE.equals(args[1]);
-     handler.post(()->onContentLight(taskId,light));
-    }
-    return null;
-   });
-   mgrCls.getMethod("registerEmbeddedWindowContainerCallback",face,int.class).invoke(mgr,callback,host.taskId());
-   controlBarCallback=callback;
-   Log.i(TAG,"control_bar_callback task="+host.taskId());
-  }catch(Throwable e){Log.w(TAG,"control_bar_callback_unavailable",e);}
- }
- void unregisterControlBarLight(){
-  Object callback=controlBarCallback;controlBarCallback=null;
-  if(callback==null)return;
-  try{
-   Class<?> mgrCls=CanvasContract.require().manager;
-   Object mgr=mgrCls.getMethod("getInstance").invoke(null);
-   Class<?> face=Class.forName(CanvasContract.WINDOW_MANAGER+"$IEmbeddedWindowCallback");
-   mgrCls.getMethod("unregisterEmbeddedWindowContainerCallback",face,int.class).invoke(mgr,callback,host.taskId());
-  }catch(Throwable e){Log.w(TAG,"control_bar_callback_release_failed",e);}
- }
- void detachCaption(){
-  if(!captionAttached||host.more()==null)return;
-  try{host.windowManager().removeViewImmediate(host.more());}catch(Throwable ignored){}
-  captionAttached=false;
- }
- void layoutCaption(){
-  if(host.layoutSwitchVisuals()!=null){detachCaption();return;}
-  if(host.more()==null||session.slots.isEmpty()||host.closing()||host.stage()==null||host.stage().getWidth()<=0){detachCaption();return;}
-  CardLayout.Result geometry=host.cardGeometry();
-  if(geometry.cards.length==0){detachCaption();return;}
-  int[] main=geometry.cards[Math.min(session.primary,geometry.cards.length-1)];
-  android.util.DisplayMetrics dm=host.resources().getDisplayMetrics();
-  float scale=ControlBarMetrics.scale(main[2],main[3],dm.widthPixels,dm.heightPixels);
-  host.more().setLightContent(primaryLightContent());
-  int w=ControlBarMetrics.hit(ControlBarMetrics.ASSET_W,dm.density,scale);
-  int h=ControlBarMetrics.hit(ControlBarMetrics.ASSET_H,dm.density,scale);
-  int[] loc=new int[2];host.stage().getLocationInWindow(loc);
-  int x=loc[0]+main[0]+Math.max(0,(main[2]-w)/2);
-  int y=loc[1]+main[1];
-  WindowManager.LayoutParams lp;
-  if(!captionAttached){
-   android.os.IBinder token=host.window().getDecorView().getWindowToken();
-   if(token==null){host.stage().post(this::layoutCaption);return;}
-   lp=new WindowManager.LayoutParams(w,h,WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL|WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,android.graphics.PixelFormat.TRANSLUCENT);
-   lp.token=token;lp.gravity=Gravity.TOP|Gravity.LEFT;lp.setTitle("WindowDeckCaption");lp.x=x;lp.y=y;
-   try{host.windowManager().addView(host.more(),lp);captionAttached=true;Log.i(TAG,"caption_attached x="+x+" y="+y+" w="+w+" h="+h+" scale="+scale);}
-   catch(Throwable e){Log.w(TAG,"caption_attach_failed",e);return;}
-  }else{
-   lp=(WindowManager.LayoutParams)host.more().getLayoutParams();
-   if(lp.x==x&&lp.y==y&&lp.width==w&&lp.height==h)return;
-   lp.x=x;lp.y=y;lp.width=w;lp.height=h;
-   try{host.windowManager().updateViewLayout(host.more(),lp);}catch(Throwable e){Log.w(TAG,"caption_update_failed",e);}
-  }
  }
 }

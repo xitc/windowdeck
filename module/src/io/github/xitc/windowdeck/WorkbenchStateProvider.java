@@ -23,7 +23,8 @@ public final class WorkbenchStateProvider extends ContentProvider {
    }
    return Bundle.EMPTY;
   }
-  if(HandoffDiagnostics.START.equals(method)||HandoffDiagnostics.STATUS.equals(method)||HandoffDiagnostics.STOP.equals(method))
+  if(HandoffDiagnostics.START.equals(method)||HandoffDiagnostics.STATUS.equals(method)||HandoffDiagnostics.STOP.equals(method)
+    ||HandoffDiagnostics.LIVE_PROBE_START.equals(method)||HandoffDiagnostics.LIVE_PROBE_READ.equals(method))
    return Binder.getCallingUid()==android.os.Process.myUid()?diagnostics.control(method):null;
   android.content.SharedPreferences prefs=getContext().getSharedPreferences("workbench_state",0);
   if("publish".equals(method)){

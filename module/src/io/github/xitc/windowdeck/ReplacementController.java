@@ -36,11 +36,27 @@ final class ReplacementController<T> {
  private Run<T> current;
  ReplacementController(Scheduler scheduler,Host<T> host){this.scheduler=scheduler;this.host=host;}
  Run<T> current(){return current;}
- boolean bind(Run<T> run,int task){return current==run&&run!=null&&run.gate.bind(task);}
- void initialize(Run<T> run,boolean success){if(current==run&&run!=null)run.gate.initialize(success);}
- boolean begin(T old,T fresh,int index,int primary){
+ boolean bind(Run<T> run,int task){
+  boolean ok=current==run&&run!=null&&run.gate.bind(task);
+  if(ok&&run.phase==Phase.WAITING)poke();
+  return ok;
+ }
+ void initialize(Run<T> run,boolean success){
+  if(current==run&&run!=null){
+   run.gate.initialize(success);
+   if(run.phase==Phase.WAITING)poke();
+  }
+ }
+ /** Re-check readiness immediately when task/surface callbacks arrive instead of waiting for the fallback timer. */
+ void poke(){
+  if(current==null||current.phase!=Phase.WAITING)return;
+  scheduler.remove(current.retry);
+  poll(current);
+ }
+ boolean begin(T old,T fresh,int index,int primary){return begin(old,fresh,index,primary,false);}
+ boolean begin(T old,T fresh,int index,int primary,boolean mainEntrance){
   if(current!=null)return false;
-  Run<T> run=new Run<>(old,fresh,index,primary);current=run;
+  Run<T> run=new Run<>(old,fresh,index,primary);run.mainEntrance=mainEntrance;current=run;
   run.timeout=()->cancel(run,"timeout");run.retry=()->poll(run);
   scheduler.post(run.timeout,10000);
   try{host.prepare(run,()->install(run));}
@@ -64,7 +80,7 @@ final class ReplacementController<T> {
   if(current!=run||run.phase!=Phase.WAITING)return;
   if(!host.valid(run)||run.gate.finished()){cancel(run,"new_task_failed");return;}
   String key=readyKey(run);
-  if(key==null){scheduler.post(run.retry,32);return;}
+  if(key==null){scheduler.post(run.retry,16);return;}
   run.phase=Phase.COMMITTING;long attempt=++run.attempt;
   try{host.commitFrame(()->frameCommitted(run,attempt,key));}
   catch(Throwable error){cancel(run,"fit_failed");host.failed(error);}

@@ -253,10 +253,7 @@ void releaseEntranceCoverAfterSourceCommit(String key,BooleanSupplier stillWaiti
 private void presentCoveredFrame(int generation,String key,BooleanSupplier stillWaiting,Runnable finished){
    if(generation!=coverWaitGeneration||entranceCover==null)return;
    HandoffCover current=entranceCover;
-   // Two animation frames on top of the commit, the same margin releaseSlot() uses before it
-   // uncovers resumed tasks. A commit is a submission; the compositor presents it a frame later,
-   // and closing on the commit itself could expose one frame of the still-hidden launcher.
-   host.stage().postOnAnimation(()->host.stage().postOnAnimation(()->{
+   Runnable complete=()->{
     if(generation!=coverWaitGeneration||entranceCover!=current){if(finished!=null)finished.run();return;}
     if(!stillWaiting.getAsBoolean()){coverReleasePending=false;return;}
     if(!key.equals(entranceSurfaceKey())){
@@ -267,7 +264,11 @@ private void presentCoveredFrame(int generation,String key,BooleanSupplier still
     closeEntranceCover("frame_committed");
     if(finished==null)unlockEntranceInput();
     else{Log.i(TAG,"entrance_cover_reused_arrival_commit");finished.run();}
-   }));
+   };
+   // Reused arrival commit already waited for both SurfaceControl commit and host
+   // frame commit; one animation tick lets the compositor present it before uncovering.
+   if(finished!=null)host.stage().postOnAnimation(complete);
+   else host.stage().postOnAnimation(()->host.stage().postOnAnimation(complete));
 }
 Bitmap snapshotWorkbench(){
   try{

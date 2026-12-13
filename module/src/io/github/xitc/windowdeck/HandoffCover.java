@@ -5,12 +5,7 @@ import android.animation.ValueAnimator;
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.graphics.Bitmap;
-import android.graphics.Canvas;
-import android.graphics.Matrix;
-import android.graphics.Path;
 import android.graphics.PixelFormat;
-import android.graphics.RenderEffect;
-import android.graphics.Shader;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
@@ -21,14 +16,10 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.AttachedSurfaceControl;
-import android.view.ContextThemeWrapper;
 import android.view.Gravity;
 import android.view.SurfaceControl;
-import android.view.View;
 import android.view.WindowManager;
-import android.widget.Button;
 import android.widget.FrameLayout;
-import android.widget.ImageView;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import de.robv.android.xposed.XposedHelpers;
@@ -54,7 +45,7 @@ import de.robv.android.xposed.XposedHelpers;
  * → {@code resetDrawState}), during which the ROM's transition has already hidden the launcher and
  * the wallpaper — see {@code docs/启动动画对比与改进.md} §1.1.1.
  */
-final class HandoffCover {
+final class HandoffCover implements PickerCoverStage.Host {
  /** Supplies a workbench-local bitmap when the screen capture is not available. */
  interface Snapshot { Bitmap capture(); }
 
@@ -64,18 +55,11 @@ final class HandoffCover {
  private WindowManager windows;
  private FrameLayout view;
  private SnapshotMotionView scene;
- private AddPreview addPreview;
+ private HandoffOverlays.AddPreview addPreview;
  private Bitmap bitmap;
  private boolean bitmapHasContent;
  private boolean displaySnapshot;
- private Bundle pickerOrigin;
- private Supplier<Bitmap> pickerWallpaper;
- private PickerIconDrawable pickerIcon;
- private Bitmap pickerContent;
- private ArrivalMotion.DesktopPath pickerPath;
- private Runnable pickerFrame;
- private long pickerLastFrame,pickerFrameGap;
- private int pickerFrames,pickerMovedFrames;
+ private final PickerCoverStage picker=new PickerCoverStage(this);
  private Bitmap sourceFrame;
  private Bitmap poseSnapshot;
  private IBinder sourceToken;
@@ -94,7 +78,7 @@ final class HandoffCover {
  private float geometryProgress,backgroundProgress;
  private boolean backgroundStarted,portraitReveal;
  private Consumer<String> closedListener;
- private EntranceWallpaper entranceWallpaper;
+ private HandoffOverlays.EntranceWallpaper entranceWallpaper;
  private HandoffDiagnostics diagnostics;
  private boolean firstSnapshotFrame;
  private Consumer<Boolean> motionResult;
@@ -117,6 +101,21 @@ final class HandoffCover {
  private HandoffCover(String reason){this.reason=reason;}
  void diagnostics(HandoffDiagnostics trace){diagnostics=trace;}
 
+ @Override public boolean closed(){return closed;}
+ @Override public boolean dispatched(){return dispatched;}
+ @Override public boolean displaySnapshot(){return displaySnapshot;}
+ @Override public boolean bitmapHasContent(){return bitmapHasContent;}
+ @Override public String reason(){return reason;}
+ @Override public Handler main(){return main;}
+ @Override public long started(){return started;}
+ @Override public FrameLayout view(){return view;}
+ @Override public SnapshotMotionView scene(){return scene;}
+ @Override public Bitmap bitmap(){return bitmap;}
+ @Override public int captureWidth(){return captureWidth;}
+ @Override public int captureHeight(){return captureHeight;}
+ @Override public int captureRotation(){return captureRotation;}
+ @Override public int viewportTurns(){return viewportTurns;}
+
  static HandoffCover create(Context context){
   return create(context,"swipe",null,false,null,null);
  }
@@ -128,11 +127,11 @@ final class HandoffCover {
   // A valid recents display capture can already contain its source card blended
   // with an earlier frame. Keep that capture as background; move the opaque task
   // snapshot independently, and pass those same pixels to the destination host.
-  if(!cover.closed&&(preferTaskFrame||!cover.bitmapHasContent)&&taskFrame(taskFrame)){
+  if(!cover.closed&&(preferTaskFrame||!cover.bitmapHasContent)&&HandoffCapture.taskFrame(taskFrame)){
    cover.sourceFrame=taskFrame;cover.scene.sourceFrame(taskFrame);
    Log.i(TAG,"handoff_source_frame task_snapshot=true live=false size="+taskFrame.getWidth()+"x"+taskFrame.getHeight());
   }else{
-   recycle(taskFrame);
+   HandoffCapture.recycle(taskFrame);
    if(!cover.closed&&!cover.bitmapHasContent)cover.close("source_pixels_unavailable");
   }
   return cover;
@@ -176,18 +175,18 @@ final class HandoffCover {
  }
  /** Only this release's layer capture can arm the source-token or portrait cover. */
  void acceptSourcePixels(Bitmap frame){
-  if(closed||visualDetached||!sourcePixelsPending||poseSnapshot!=null){recycle(frame);return;}
+  if(closed||visualDetached||!sourcePixelsPending||poseSnapshot!=null){HandoffCapture.recycle(frame);return;}
   if(releaseFrame!=null){
-   String failure=releaseFrame.accept(usable(frame)?frame.getWidth():0,usable(frame)?frame.getHeight():0,
-     taskFrame(frame),SystemClock.uptimeMillis());
-   if(failure!=null){recycle(frame);close(failure);return;}
-  }else if(!taskFrame(frame)){recycle(frame);close("release_pixels_unavailable");return;}
+   String failure=releaseFrame.accept(HandoffCapture.usable(frame)?frame.getWidth():0,HandoffCapture.usable(frame)?frame.getHeight():0,
+     HandoffCapture.taskFrame(frame),SystemClock.uptimeMillis());
+   if(failure!=null){HandoffCapture.recycle(frame);close(failure);return;}
+  }else if(!HandoffCapture.taskFrame(frame)){HandoffCapture.recycle(frame);close("release_pixels_unavailable");return;}
   if(portraitCrop!=null){
    // Draw this task's retained crop at the exact release pose before showing the window.
    PortraitContentGeometry release=PortraitContentGeometry.create(portraitWidth,portraitHeight,portraitCrop,portraitBox,
      new int[]{portraitWidth,portraitHeight},portraitCrop,
      new float[]{portraitBox[0],portraitBox[1],portraitBox[2],portraitBox[1],portraitBox[2],portraitBox[3],portraitBox[0],portraitBox[3]},portraitBox);
-   if(release==null){recycle(frame);close("portrait_source_geometry_unavailable");return;}
+   if(release==null){HandoffCapture.recycle(frame);close("portrait_source_geometry_unavailable");return;}
    scene.portraitContent(release);
    RectF box=new RectF(portraitBox[0],portraitBox[1],portraitBox[2],portraitBox[3]);
    scene.configure(box,portraitRadius,box,portraitRadius,null);
@@ -222,12 +221,12 @@ final class HandoffCover {
  }
 
  /** One chrome-only layer, with no capture or input ownership. */
- static HandoffCover createAddPreview(Context context,int[] box,float[] quad,float progress){
+ static HandoffCover createAddPreview(Context context,int[] box,float[] quad,float progress,boolean sideRight,int screenWidth,RectF card,float cardRadius){
   HandoffCover cover=new HandoffCover("recents_add_preview");
   try{
    cover.windows=context.getSystemService(WindowManager.class);
    cover.view=new FrameLayout(context);
-   if(quad!=null)cover.drawAddPreview(context,box,quad,progress);
+   if(quad!=null)cover.drawAddPreview(context,box,quad,progress,sideRight,screenWidth,card,cardRadius);
    cover.attach(context);
   }catch(Throwable e){
    Log.w(TAG,"handoff_add_preview_unavailable",e);cover.close("unavailable");
@@ -235,10 +234,10 @@ final class HandoffCover {
   return cover;
  }
 
- void drawAddPreview(Context context,int[] box,float[] quad,float progress){
+ void drawAddPreview(Context context,int[] box,float[] quad,float progress,boolean sideRight,int screenWidth,RectF card,float cardRadius){
   if(closed||view==null)return;
-  addPreview=new AddPreview(context,box,quad);
-  addPreview.progress(progress);
+  addPreview=new HandoffOverlays.AddPreview(context,box,quad,sideRight,screenWidth);
+  addPreview.update(progress,card,cardRadius);
   view.addView(addPreview,new FrameLayout.LayoutParams(-1,-1));
  }
 
@@ -251,32 +250,8 @@ final class HandoffCover {
   }catch(Throwable e){Log.w(TAG,"handoff_add_preview_layer_unavailable",e);return null;}
  }
 
- void updateAddPreview(float progress){
-  if(addPreview!=null)addPreview.progress(progress);
- }
-
- private static final class AddPreview extends View {
-  private final Button add;
-  private final Matrix projection=new Matrix();
-  private final int x,y,right;
-  private float fraction;
-  AddPreview(Context context,int[] box,float[] quad){
-   super(context);
-   add=Ui.addCard(new ContextThemeWrapper(context,android.R.style.Theme_Material_NoActionBar));
-   setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-   x=box[0];y=box[1];right=box[2];
-   int w=right-x,h=box[3]-y;
-   add.measure(MeasureSpec.makeMeasureSpec(w,MeasureSpec.EXACTLY),MeasureSpec.makeMeasureSpec(h,MeasureSpec.EXACTLY));
-   add.layout(0,0,w,h);
-   projection.setPolyToPoly(new float[]{0,0,w,0,w,h,0,h},0,quad,0,4);
-  }
-  void progress(float value){fraction=value;invalidate();}
-  @Override protected void onDraw(Canvas canvas){
-   int save=canvas.save();
-   canvas.translate(x-right*(1-fraction),y);
-   canvas.concat(projection);add.draw(canvas);
-   canvas.restoreToCount(save);
-  }
+ void updateAddPreview(float progress,RectF card,float cardRadius){
+  if(addPreview!=null)addPreview.update(progress,card,cardRadius);
  }
 
  boolean drawEntranceWallpaper(Bitmap bitmap,int width,int height,RectF card,float radius,float progress,SurfaceControl.Transaction task){
@@ -285,7 +260,7 @@ final class HandoffCover {
   if(root==null)return false;
   try{
    if(entranceWallpaper==null){
-    entranceWallpaper=new EntranceWallpaper(view.getContext(),bitmap);
+    entranceWallpaper=new HandoffOverlays.EntranceWallpaper(view.getContext(),bitmap);
     view.addView(entranceWallpaper,0,new FrameLayout.LayoutParams(-1,-1));
    }
    entranceWallpaper.update(card,radius,progress);
@@ -297,33 +272,6 @@ final class HandoffCover {
 
  void removeEntranceWallpaper(){
   if(entranceWallpaper!=null){view.removeView(entranceWallpaper);entranceWallpaper=null;}
- }
-
- private static final class EntranceWallpaper extends FrameLayout {
-  private final Path hole=new Path();
-  private final ImageView image;
-  EntranceWallpaper(Context context,Bitmap bitmap){
-   super(context);
-   image=new ImageView(context);
-   image.setScaleType(ImageView.ScaleType.FIT_XY);
-   image.setImageBitmap(bitmap);
-   image.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-   addView(image,new FrameLayout.LayoutParams(-1,-1));
-  }
-  void update(RectF card,float radius,float progress){
-   hole.rewind();
-   hole.addRoundRect(card,radius,radius,Path.Direction.CW);
-   float blur=180f*EntranceMotion.revealAlpha(progress);
-   image.setRenderEffect(blur>=1f?RenderEffect.createBlurEffect(blur,blur,Shader.TileMode.CLAMP):null);
-   image.setAlpha(EntranceMotion.backdropFraction(2f*progress));
-   invalidate();
-  }
-  @Override protected void dispatchDraw(Canvas canvas){
-   int saved=canvas.save();
-   canvas.clipOutPath(hole);
-   super.dispatchDraw(canvas);
-   canvas.restoreToCount(saved);
-  }
  }
 
  /** This display frame is captured after the Recents leash's terminal transaction. */
@@ -349,32 +297,32 @@ final class HandoffCover {
    // C17 Display.getRotation() may return the launcher's compact-window
    // rotation (portrait), even while captureDisplay returns the landscape
    // display. Read the compositor display's WM rotation instead.
-   int captureRotation=captureRotation(context);
-   Bitmap captured=terminal!=null?terminal:captureNow(context);
+   int captureRotation=HandoffCapture.captureRotation(context);
+   Bitmap captured=terminal!=null?terminal:HandoffCapture.captureNow(context);
    if(terminal!=null&&(captureRotation!=0||terminal.getWidth()!=bounds.width()||terminal.getHeight()!=bounds.height())){
-    recycle(terminal);throw new IllegalStateException("Terminal display geometry changed");
+    HandoffCapture.recycle(terminal);throw new IllegalStateException("Terminal display geometry changed");
    }
-   if(captureRotation!=captureRotation(context)){
-    Log.w(TAG,"handoff_capture_rotation_changed");recycle(captured);captured=null;
+   if(captureRotation!=HandoffCapture.captureRotation(context)){
+    Log.w(TAG,"handoff_capture_rotation_changed");HandoffCapture.recycle(captured);captured=null;
    }
    // This owned release bitmap is immutable. Validate it once; hardware-to-CPU
    // readback for the nine-pixel probe must not repeat along the release path.
-   boolean capturedHasContent=terminal!=null||coverFrame(captured);
-   if(usable(captured)&&!capturedHasContent&&taskFrame(taskFrame)
+   boolean capturedHasContent=terminal!=null||("hang_front".equals(reason)?HandoffCapture.hangCoverFrame(captured):HandoffCapture.coverFrame(captured));
+   if(HandoffCapture.usable(captured)&&!capturedHasContent&&HandoffCapture.taskFrame(taskFrame)
      &&DisplayGeometry.sameAspect(taskFrame.getWidth(),taskFrame.getHeight(),captured.getWidth(),captured.getHeight())){
     Bitmap copy=taskFrame.copy(Bitmap.Config.ARGB_8888,false);
     if(copy!=null){
      Bitmap sized=Bitmap.createScaledBitmap(copy,captured.getWidth(),captured.getHeight(),true);
-     if(sized!=copy)recycle(copy);
-     recycle(captured);captured=sized;capturedHasContent=coverFrame(captured);source="task_snapshot";
+     if(sized!=copy)HandoffCapture.recycle(copy);
+     HandoffCapture.recycle(captured);captured=sized;capturedHasContent=HandoffCapture.coverFrame(captured);source="task_snapshot";
      Log.i(TAG,"handoff_cover_bitmap source=task_snapshot live=false size="+captured.getWidth()+"x"+captured.getHeight());
     }
    }
    if(!capturedHasContent){
-    if(!usable(captured)){source="snapshot";captured=fallback==null?null:fallback.capture();capturedHasContent=coverFrame(captured);}
+    if(!HandoffCapture.usable(captured)){source="snapshot";captured=fallback==null?null:fallback.capture();capturedHasContent=HandoffCapture.coverFrame(captured);}
     else Log.w(TAG,"handoff_cover_bitmap source=display usable=false");
    }
-   if(!usable(captured))throw new IllegalStateException("No cover bitmap");
+   if(!HandoffCapture.usable(captured))throw new IllegalStateException("No cover bitmap");
    cover.bitmap=captured;
    cover.bitmapHasContent=capturedHasContent;
    cover.displaySnapshot="display".equals(source);
@@ -406,14 +354,11 @@ final class HandoffCover {
     if((cover.motion!=null||cover.sweepOwned)&&(vw!=cover.width||vh!=cover.height)){cover.close("display_changed_during_motion");return;}
     cover.width=vw;cover.height=vh;
     int wmRotation=context.getDisplay().getRotation();
-    try{wmRotation=captureRotation(context);}catch(Throwable e){Log.w(TAG,"handoff_viewport_rotation_unavailable",e);}
+    try{wmRotation=HandoffCapture.captureRotation(context);}catch(Throwable e){Log.w(TAG,"handoff_viewport_rotation_unavailable",e);}
     int viewportTurns=DisplayGeometry.viewportTurns(cover.captureWidth,cover.captureHeight,cover.width,cover.height,
       cover.captureRotation,wmRotation,context.getDisplay().getRotation());
     if(viewportTurns<0){cover.close("viewport_geometry_changed");return;}
-    if(cover.pickerPath!=null&&(viewportTurns!=0||vw!=cover.captureWidth||vh!=cover.captureHeight)){
-     cover.pickerPath.abandon();
-     cover.clearPickerIcon();
-    }
+    cover.picker.onViewportChanged(viewportTurns,vw,vh);
     cover.viewportTurns=viewportTurns;
     cover.scene.rebase(viewportTurns);
     Log.i(TAG,"handoff_cover_layout reason="+reason+" viewport="+cover.width+"x"+cover.height+" wm_rotation="+wmRotation+" context_rotation="+context.getDisplay().getRotation()+" turns="+viewportTurns);
@@ -429,45 +374,6 @@ final class HandoffCover {
    cover.close("unavailable");
   }
   return cover;
- }
-
- /** Android 17 moved the privileged capture API from ScreenCapture to ScreenCaptureInternal. */
- private static int captureRotation(Context context) throws Exception {
-  int displayId=context.getDisplay().getDisplayId();
-  if(displayId==0){
-   Object wm=XposedHelpers.callStaticMethod(Class.forName("android.view.WindowManagerGlobal"),"getWindowManagerService");
-   return (Integer)XposedHelpers.callMethod(wm,"getDefaultDisplayRotation");
-  }
-  Object global=XposedHelpers.callStaticMethod(Class.forName("android.hardware.display.DisplayManagerGlobal"),"getInstance");
-  Object info=XposedHelpers.callMethod(global,"getDisplayInfo",displayId);
-  return XposedHelpers.getIntField(info,"rotation");
- }
-
- static Bitmap captureNow(Context context){
-  try{return captureDisplay(context.getDisplay().getDisplayId());}
-  catch(Throwable e){Log.w(TAG,"handoff_cover_capture_failed",e);return null;}
- }
-
- /** The display id is resolved on the main thread. The capture itself can run in the background. */
- static Bitmap captureNow(int displayId){return captureDisplay(displayId);}
-
- static Bitmap captureNow(int displayId,SurfaceControl exclude){return captureDisplay(displayId,exclude);}
-
- private static Bitmap captureDisplay(int displayId){return captureDisplay(displayId,null);}
-
- private static Bitmap captureDisplay(int displayId,SurfaceControl exclude){
-  try{
-   Class<?> capture=Class.forName("android.window.ScreenCaptureInternal");
-   Object builder=XposedHelpers.newInstance(Class.forName("android.window.ScreenCaptureInternal$CaptureArgs$Builder"));
-   if(exclude!=null)XposedHelpers.callMethod(builder,"setExcludeLayers",(Object)new SurfaceControl[]{exclude});
-   Object args=XposedHelpers.callMethod(builder,"build");
-   Object listener=XposedHelpers.callStaticMethod(capture,"createSyncCaptureListener");
-   Object wm=XposedHelpers.callStaticMethod(Class.forName("android.view.WindowManagerGlobal"),"getWindowManagerService");
-   XposedHelpers.callMethod(wm,"captureDisplay",displayId,args,listener);
-   Object buffer=XposedHelpers.callMethod(listener,"getBuffer");
-   if(buffer==null)return null;
-   return (Bitmap)XposedHelpers.callMethod(buffer,"asBitmap");
-  }catch(Throwable e){Log.w(TAG,"handoff_cover_capture_failed",e);return null;}
  }
 
  private void attach(Context context){
@@ -508,45 +414,6 @@ final class HandoffCover {
   return p;
  }
 
- private static boolean usable(Bitmap bitmap){
-  return bitmap!=null&&!bitmap.isRecycled()&&bitmap.getWidth()>0&&bitmap.getHeight()>0;
- }
-
- static void recycle(Bitmap bitmap){if(bitmap!=null&&!bitmap.isRecycled())bitmap.recycle();}
-
- /** Opaque pixels that are neither a black buffer nor a near-white rotation buffer. */
- static boolean coverFrame(Bitmap bitmap){
-  int[] pixels=sample(bitmap);
-  return TaskSurfaceEvidence.presented(pixels)&&!TaskSurfaceEvidence.washed(pixels);
- }
- static boolean taskFrame(Bitmap bitmap){return TaskSurfaceEvidence.opaqueSnapshot(sample(bitmap));}
- static boolean visibleTaskFrame(Bitmap bitmap){return TaskSurfaceEvidence.presented(sample(bitmap));}
- /** Off-thread preparation; the caller rejects late results from a different gesture/task. */
- static Bitmap captureTask(int task){
-  try{
-   Object wm=XposedHelpers.callStaticMethod(Class.forName("android.view.WindowManagerGlobal"),"getWindowManagerService");
-   return (Bitmap)XposedHelpers.callMethod(wm,"snapshotTaskForRecents",task);
-  }catch(Throwable e){Log.w(TAG,"swipe_source_snapshot_failed task="+task,e);return null;}
- }
-
- private static int[] sample(Bitmap bitmap){
-  if(!usable(bitmap))return null;
-  Bitmap copy=null;
-  try{
-   Bitmap read=bitmap;
-   if(bitmap.getConfig()!=Bitmap.Config.ARGB_8888){
-    copy=bitmap.copy(Bitmap.Config.ARGB_8888,false);
-    if(!usable(copy))return null;
-    read=copy;
-   }
-   int w=read.getWidth(),h=read.getHeight(),n=0;
-   int[] out=new int[9];
-   for(int y=1;y<=3;y++)for(int x=1;x<=3;x++)out[n++]=read.getPixel(Math.min(w-1,w*x/4),Math.min(h-1,h*y/4));
-   return out;
-  }catch(Throwable e){Log.w(TAG,"handoff_cover_sample_failed",e);return null;}
-  finally{recycle(copy);}
- }
-
  /** Runs once, before the cover fades, so the launcher recents leash is already hidden. */
  void concealUnderlay(Runnable action){if(!closed&&action!=null)underlay=action;}
 
@@ -584,78 +451,11 @@ final class HandoffCover {
   if(conceal&&!releaseShown){main.postDelayed(commitTimeout,MotionSpec.FRAME_TIMEOUT_MS);return;}
   armDispatch();
  }
- void preparePickerIcon(Bundle origin,Supplier<Bitmap> wallpaper){
-  if(!closed&&!dispatched&&displaySnapshot&&bitmapHasContent&&"hang_front".equals(reason)
-    &&LauncherPickerOrigin.image(origin)!=null&&usable(wallpaper.get())){
-   pickerOrigin=origin;pickerWallpaper=wallpaper;
-   int task=origin.getInt("previewTask",-1);
-   if(task>=0)new Thread(()->{
-    Bitmap frame=captureTask(task);
-    if(usable(frame)&&frame.getWidth()<frame.getHeight()&&visibleTaskFrame(frame))
-     main.post(()->{if(!closed&&pickerOrigin==origin){
-      pickerContent=frame;
-      Log.i(TAG,"picker_preview_task_ready task="+task);
-     }});
-   },"WindowDeck-picker-preview").start();
-  }
- }
- private void startPickerIcon(){
-  if(pickerOrigin==null||view==null||viewportTurns!=0||captureRotation!=0
-    ||pickerOrigin.getInt("rotation",-1)!=0||pickerOrigin.getInt("display",-1)!=0)return;
-  Rect viewport=pickerOrigin.getParcelable("viewport",Rect.class);
-  Rect bounds=pickerOrigin.getParcelable("bounds",Rect.class);
-  Bitmap image=LauncherPickerOrigin.image(pickerOrigin);
-  if(image==null||viewport==null||bounds==null||bounds.isEmpty()||!viewport.contains(bounds)
-    ||viewport.width()!=captureWidth||viewport.height()!=captureHeight
-    ||view.getWidth()!=captureWidth||view.getHeight()!=captureHeight)return;
-  int[] location=new int[2];view.getLocationOnScreen(location);
-  if(location[0]!=0||location[1]!=0||viewport.left!=0||viewport.top!=0||!ValueAnimator.areAnimatorsEnabled())return;
-  float[] target=pickerOrigin.getFloatArray("previewBox");
-  if(target==null||target.length!=4)return;
-  for(float v:target)if(!Float.isFinite(v))return;
-  if(target[0]<0||target[1]<0||target[2]<=0||target[3]<=0
-    ||target[0]+target[2]>captureWidth||target[1]+target[3]>captureHeight)return;
-  Bitmap wallpaper=pickerWallpaper.get();
-  if(!usable(wallpaper))return;
-  int[] source=ArrivalMotion.desktopIconBox(bounds.left-location[0],bounds.top-location[1],bounds.width(),bounds.height());
-  pickerPath=LauncherOpenChannels.path(pickerOrigin,source,target);
-  if(pickerPath==null)return;
-  float endRadius=Ui.dp(view.getContext(),Ui.MAIN_RADIUS);
-  PickerIconDrawable icon=new PickerIconDrawable(view.getResources(),image);
-  icon.place(source[0],source[1],source[2],source[3]);
-  view.getOverlay().add(icon);
-  pickerIcon=icon;
-  pickerFrame=()->{
-   if(pickerPath==null||view==null)return;
-   long now=SystemClock.uptimeMillis();
-   if(pickerFrames>0)pickerFrameGap=Math.max(pickerFrameGap,now-pickerLastFrame);
-   pickerLastFrame=now;
-   pickerFrames++;
-   ArrivalMotion.DesktopFrame sample=pickerPath.prelude(now);
-   float[] box=sample.box(0,0);
-   view.postOnAnimation(pickerFrame);
-   Bitmap backdrop=usable(wallpaper)?wallpaper:pickerWallpaper.get();
-   float windowAlpha=pickerPath.windowAlpha(box);
-   scene.pickerBackdrop(backdrop,windowAlpha);
-   if(Log.isLoggable("WindowDeckMotion",Log.DEBUG))
-    Log.d("WindowDeckMotion","picker_cover center_size="+java.util.Arrays.toString(sample.value)
-     +" velocity_px_ms="+java.util.Arrays.toString(sample.velocity));
-   if(!icon.placePreview(box,pickerPath.radius(pickerPath.lastPreludeTime(),endRadius),windowAlpha,pickerContent))return;
-   if(++pickerMovedFrames==1)
-    view.getViewTreeObserver().registerFrameCommitCallback(()->main.post(()->{
-     if(!closed&&pickerIcon==icon)Log.i(TAG,"picker_icon_motion_frame ms="+(SystemClock.uptimeMillis()-started));
-    }));
-  };
-  Log.i(TAG,"picker_icon_motion_start ms="+(SystemClock.uptimeMillis()-started));
-  view.postOnAnimation(pickerFrame);
- }
- ArrivalMotion.DesktopPath pickerPath(Bundle origin,Rect viewport){
-  if(closed||pickerOrigin!=origin||pickerPath==null||view==null||viewportTurns!=0
-    ||view.getWidth()!=captureWidth||view.getHeight()!=captureHeight)return null;
-  int[] location=new int[2];view.getLocationOnScreen(location);
-  if(location[0]!=viewport.left||location[1]!=viewport.top)return null;
-  return pickerPath;
- }
+ void preparePickerIcon(Bundle origin,Supplier<Bitmap> wallpaper){picker.prepare(origin,wallpaper);}
+ ArrivalMotion.DesktopPath pickerPath(Bundle origin,Rect viewport){return picker.path(origin,viewport);}
+ /** Advance pickerPath to at least the latest frame submitted by the VSync surface. */
+ long syncPickerPath(long frameTime){return picker.syncPath(frameTime);}
+ void continuePickerBackground(PickerBackdrop.Root root){picker.continueBackground(root);}
  /** The release bitmap has been drawn. Present that buffer before the portrait host starts. */
  private void showRelease(){
   if(closed||releaseShown||view==null)return;
@@ -695,7 +495,15 @@ final class HandoffCover {
   // Finish Recents only after its complete task pixels are retained. A draw callback
   // for the background screenshot alone cannot discharge this capture barrier.
   if(releaseFrame!=null&&!releaseFrame.mayDispatch())return;
-  view.getViewTreeObserver().registerFrameCommitCallback(()->main.post(()->dispatch("frame_committed")));
+  view.getViewTreeObserver().registerFrameCommitCallback(()->main.post(()->{
+   if(closed||dispatched||view==null)return;
+   if(picker.needsFallbackFrameBeforeDispatch()){
+    // The initial icon is still at rest on the UI-thread fallback. Submit one moving
+    // buffer before raising the container can occupy this same UI thread. Keep the watchdog.
+    view.getViewTreeObserver().registerFrameCommitCallback(()->main.post(()->dispatch("frame_committed")));
+    view.invalidate();
+   }else dispatch("frame_committed");
+  }));
   view.invalidate();main.removeCallbacks(commitTimeout);main.postDelayed(commitTimeout,MotionSpec.FRAME_TIMEOUT_MS);
  }
  /** The bootstrap parcel and valid READY advance this release's phase; duplicates do not. */
@@ -753,9 +561,9 @@ final class HandoffCover {
   pose.putFloat(HandoffProtocol.RADIUS,scene.sampleRadius());
   try{
    Bitmap pixels=sourceFrame==null?bitmap:sourceFrame;
-   if(!usable(pixels))return null;
+   if(!HandoffCapture.usable(pixels))return null;
    if(poseSnapshot==null)poseSnapshot=pixels.getConfig()==Bitmap.Config.HARDWARE?pixels:pixels.copy(Bitmap.Config.HARDWARE,false);
-   if(!usable(poseSnapshot))return null;
+   if(!HandoffCapture.usable(poseSnapshot))return null;
    pose.putParcelable(HandoffProtocol.SNAPSHOT,poseSnapshot.getHardwareBuffer());
    pose.putParcelable(HandoffProtocol.SNAPSHOT_COLOR_SPACE,new android.graphics.ParcelableColorSpace(poseSnapshot.getColorSpace()));
    pose.putFloatArray(HandoffProtocol.SNAPSHOT_CROP,sourceFrame==null?crop.clone():new float[]{0,0,pixels.getWidth(),pixels.getHeight()});
@@ -813,7 +621,7 @@ final class HandoffCover {
   Runnable check=new Runnable(){public void run(){
    if(closed||view==null)return;
    boolean portrait=false;
-   try{portrait=view.getWidth()>0&&view.getWidth()<view.getHeight()&&captureRotation(view.getContext())==0;}
+   try{portrait=view.getWidth()>0&&view.getWidth()<view.getHeight()&&HandoffCapture.captureRotation(view.getContext())==0;}
    catch(Throwable e){Log.w(TAG,"handoff_launch_viewport_unavailable",e);}
    if(!portrait){
     if(SystemClock.uptimeMillis()-requested>=MotionSpec.FRAME_TIMEOUT_MS){close("portrait_launch_viewport_timeout");return;}
@@ -821,7 +629,7 @@ final class HandoffCover {
    }
    view.getViewTreeObserver().registerFrameCommitCallback(()->main.post(()->{
     if(closed||view==null)return;
-    try{if(view.getWidth()<=0||view.getWidth()>=view.getHeight()||captureRotation(view.getContext())!=0){main.post(this);return;}}
+    try{if(view.getWidth()<=0||view.getWidth()>=view.getHeight()||HandoffCapture.captureRotation(view.getContext())!=0){main.post(this);return;}}
     catch(Throwable e){close("portrait_launch_viewport_unavailable");return;}
     Log.i(TAG,"handoff_launch_viewport_committed wait_ms="+(SystemClock.uptimeMillis()-requested));
     action.run();
@@ -868,7 +676,7 @@ final class HandoffCover {
  /** Returns false for unsupported/off-screen geometry; never invents a source rectangle. */
  boolean animateTo(RectF source,float sourceRadius,RectF target,float targetRadius,Bitmap targetBackdrop,int targetRotation,float[] velocity,long sampledAt,boolean liveReady,Consumer<Boolean> result){
   int turns=DisplayGeometry.turns(captureRotation,targetRotation);
-  if(closed||view==null||scene==null||!usable(bitmap)||source==null||target==null
+  if(closed||view==null||scene==null||!HandoffCapture.usable(bitmap)||source==null||target==null
     ||!Float.isFinite(sourceRadius)||!Float.isFinite(targetRadius)||sourceRadius<0||targetRadius<0
     ||!Float.isFinite(target.left)||!Float.isFinite(target.top)||!Float.isFinite(target.right)||!Float.isFinite(target.bottom)
     ||target.width()<1||target.height()<1){
@@ -882,7 +690,7 @@ final class HandoffCover {
    motionResult=result;
    Log.i(TAG,"handoff_target_adopted pending=true target="+target+" turns="+turns+" ms="+(SystemClock.uptimeMillis()-started));
    tryStartPlan();
-   Drawable wallpaper=usable(targetBackdrop)?new android.graphics.drawable.BitmapDrawable(view.getResources(),targetBackdrop):null;
+   Drawable wallpaper=HandoffCapture.usable(targetBackdrop)?new android.graphics.drawable.BitmapDrawable(view.getResources(),targetBackdrop):null;
    if(liveReady)reveal.liveReady();
    if(wallpaper!=null||liveReady)startBackground(wallpaper,MotionSpec.ADD_CARD_MS);
    maybeReveal();
@@ -903,7 +711,7 @@ final class HandoffCover {
   scene.retarget(target,targetRadius);
   if(plannedTarget!=null)plannedTarget.set(target);
   plannedTargetRadius=targetRadius;motionResult=result;
-  Drawable wallpaper=usable(targetBackdrop)?new android.graphics.drawable.BitmapDrawable(view.getResources(),targetBackdrop):null;
+  Drawable wallpaper=HandoffCapture.usable(targetBackdrop)?new android.graphics.drawable.BitmapDrawable(view.getResources(),targetBackdrop):null;
   if(liveReady)reveal.liveReady();
   // Travel was already started by the release plan. A late host reply must
   // not add another full entrance duration after the card has landed.
@@ -926,7 +734,7 @@ final class HandoffCover {
  void awaitRail(){awaitingRail=true;}
  boolean prepareRail(Bitmap frame,int[] geometry){
   if(geometry==null)return !awaitingRail;
-  if(!RailEntrance.valid(geometry)||!usable(frame))return false;
+  if(!RailEntrance.valid(geometry)||!HandoffCapture.usable(frame))return false;
   if(geometry[0]!=Math.min(captureWidth,captureHeight)||geometry[1]!=Math.max(captureWidth,captureHeight)
     ||frame.getWidth()!=(geometry[2]==PaneLayout.LEFT_RIGHT?Math.abs(geometry[3]):geometry[0])
     ||frame.getHeight()!=(geometry[2]==PaneLayout.TOP_BOTTOM?geometry[3]:geometry[1]))return false;
@@ -940,10 +748,12 @@ final class HandoffCover {
   final boolean portraitEntrance=EntranceMotion.portraitHandoff(turns,captureWidth,captureHeight);
   portraitReveal=portraitEntrance;
   final long duration=cornerEntrance?CornerGesture.ENTER_MS:portraitEntrance?MotionSpec.PORTRAIT_HANDOFF_MS:MotionSpec.ADD_CARD_MS;
-  final long clockDuration=railGeometry==null?duration:Math.max(duration,RailEntrance.DURATION_MS);
+  final long railDuration=duration;
+  final long clockDuration=duration;
+  scene.railDuration(railDuration);
   float[] rebased=DisplayGeometry.rect(new float[]{source.left,source.top,source.right,source.bottom},captureWidth,captureHeight,turns);
   RectF portrait=new RectF(rebased[0],rebased[1],rebased[2],rebased[3]);
-  Drawable wallpaper=usable(targetBackdrop)?new android.graphics.drawable.BitmapDrawable(view.getResources(),targetBackdrop):null;
+  Drawable wallpaper=HandoffCapture.usable(targetBackdrop)?new android.graphics.drawable.BitmapDrawable(view.getResources(),targetBackdrop):null;
   if((turns&1)==1){
    // Lock before the first invalidate. A draw with turns still 0 paints the gray cut.
    sweepOwned=true;scene.lockStage(turns,captureHeight,captureWidth);
@@ -989,7 +799,7 @@ final class HandoffCover {
    if(!portraitEntrance)speed[0]=EntranceMotion.startSpeed(new float[]{portrait.left,portrait.top,portrait.right,portrait.bottom},new float[]{target.left,target.top,target.right,target.bottom},DisplayGeometry.velocity(velocity,turns),age,duration);
    if(portraitEntrance){frameTrace=new HandoffFrameTrace();frameTrace.start();}
    run.start();
-   if(railGeometry!=null)Log.i(TAG,"handoff_group_clock main_ms="+duration+" rail_ms="+RailEntrance.DURATION_MS+" delay_ms=0");
+   if(railGeometry!=null)Log.i(TAG,"handoff_group_clock main_ms="+duration+" rail_ms="+railDuration+" delay_ms=0");
    Log.i(TAG,"handoff_snapshot_motion source="+portrait+" target="+target+" rotation_turns="+turns+" duration_ms="+duration+" waiting_ms="+(SystemClock.uptimeMillis()-started)+" age_ms="+age+" curve="+(cornerEntrance?"vivo_corner_spring":portraitEntrance?"c17_zoom_cubic_out":EntranceMotion.curve(speed[0]))+" start_speed="+(cornerEntrance?0:portraitEntrance?3f:speed[0])+" sweep="+(turns!=0)+" playhead_ms=0");
   };
   // Paint the matching release pose while Recents is still above Launcher.
@@ -1000,7 +810,7 @@ final class HandoffCover {
   prepareBackdrop(backdrop);reveal.liveReady();maybeReveal();
  }}
  void prepareBackdrop(Bitmap backdrop){if(!closed){
-  Drawable wallpaper=usable(backdrop)?new android.graphics.drawable.BitmapDrawable(view.getResources(),backdrop):new android.graphics.drawable.ColorDrawable(Ui.CHROME);
+  Drawable wallpaper=HandoffCapture.usable(backdrop)?new android.graphics.drawable.BitmapDrawable(view.getResources(),backdrop):new android.graphics.drawable.ColorDrawable(Ui.CHROME);
   startBackground(wallpaper,180);
  }}
  private void startBackground(Drawable wallpaper,long duration){
@@ -1053,8 +863,7 @@ final class HandoffCover {
   if(closed)reason=closedReason;
   dispatched=true;main.removeCallbacks(commitTimeout);
   if(!"frame_committed".equals(reason))close(reason);
-  else if(pickerOrigin!=null)try{startPickerIcon();}
-  catch(RuntimeException e){clearPickerIcon();Log.w(TAG,"picker_icon_motion_unavailable",e);}
+  else picker.tryStart();
   Log.i(TAG,"handoff_cover_dispatch reason="+reason+" ms="+(SystemClock.uptimeMillis()-started));
   Runnable action=destination;destination=null;action.run();
  }
@@ -1065,7 +874,7 @@ final class HandoffCover {
   main.removeCallbacks(commitTimeout);main.removeCallbacks(releaseTimeout);
   if(backgroundMotion!=null){backgroundMotion.cancel();backgroundMotion=null;}
   if(motion!=null){ValueAnimator old=motion;motion=null;old.cancel();}
-  clearPickerIcon();
+  picker.clear();
   hideUnderlay();
   if(view!=null){if(!visualDetached)try{windows.removeViewImmediate(view);}catch(Throwable e){Log.w(TAG,"handoff_cover_remove",e);}view.removeAllViews();view=null;}
   // Let RenderThread release its bitmap reference naturally after window teardown.
@@ -1074,16 +883,5 @@ final class HandoffCover {
   Consumer<Boolean> result=motionResult;motionResult=null;if(result!=null)result.accept(false);
   if(closedListener!=null)closedListener.accept(why);
   if(destination!=null)dispatch(why);
- }
- private void clearPickerIcon(){
-  if(pickerFrame!=null&&view!=null)view.removeCallbacks(pickerFrame);
-  if(pickerFrames>0)Log.i(TAG,"picker_icon_motion_stats callbacks="+pickerFrames+" moved="+pickerMovedFrames
-   +" callback_gap_max_ms="+pickerFrameGap);
-  pickerFrames=pickerMovedFrames=0;
-  pickerLastFrame=pickerFrameGap=0;
-  pickerFrame=null;pickerPath=null;
-  if(pickerIcon!=null&&view!=null)view.getOverlay().remove(pickerIcon);
-  pickerIcon=null;pickerOrigin=null;pickerWallpaper=null;pickerContent=null;
-  if(scene!=null)scene.pickerBackdrop(null,0f);
  }
 }

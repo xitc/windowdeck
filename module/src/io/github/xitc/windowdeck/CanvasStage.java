@@ -14,7 +14,8 @@ final class CanvasStage extends FrameLayout {
  private View projectedAdd;
  private int[] projectedAddBounds;
  PreviewCard mainCard;
- PreviewCard retiringCard;
+ float mainShadowStrength;
+ final java.util.ArrayList<PreviewCard> retiringCards=new java.util.ArrayList<>();
  final boolean ownsSurfaceAperture=SurfaceApertureHook.install();
  CardSpace cardSpace(){
   android.util.DisplayMetrics dm=getResources().getDisplayMetrics();
@@ -55,13 +56,32 @@ final class CanvasStage extends FrameLayout {
   invalidate();
  }
  @Override protected void dispatchDraw(Canvas canvas){
-  // All holes precede all child chrome, including a neighbouring card's icon.
+  // All holes precede swap depth overlays and child chrome.
   for(int i=0;i<getChildCount();i++){
    View child=getChildAt(i);if(!(child instanceof PreviewCard)||child.getVisibility()!=View.VISIBLE)continue;
    PreviewCard card=(PreviewCard)child;
    float sx=card.getScaleX(),sy=card.getScaleY();
    aperture.draw(canvas,card.surfaceAperture,card.apertureWidth,card.apertureHeight,card.apertureRadius,
      card.getX()+card.getPivotX()*(1-sx),card.getY()+card.getPivotY()*(1-sy),sx,sy,card.getAlpha());
+  }
+  PreviewCard main=mainCard;
+  for(int i=0;i<retiringCards.size();i++){
+   PreviewCard retiring=retiringCards.get(i);
+   if(retiring.getVisibility()!=View.VISIBLE||retiring.getAlpha()<=0||retiring.retireScrimAlpha<=.001f)continue;
+   int save=canvas.save();
+   try{
+    if(main!=null)clipOutside(canvas,main);
+    for(int upper=0;upper<i;upper++)clipOutside(canvas,retiringCards.get(upper));
+    float sx=retiring.getScaleX(),sy=retiring.getScaleY();
+    aperture.drawScrim(canvas,retiring.surfaceAperture,retiring.apertureWidth,retiring.apertureHeight,retiring.apertureRadius,
+      retiring.getX()+retiring.getPivotX()*(1-sx),retiring.getY()+retiring.getPivotY()*(1-sy),sx,sy,retiring.retireScrimAlpha*retiring.getAlpha());
+   }finally{canvas.restoreToCount(save);}
+  }
+  if(main!=null&&main.getVisibility()==View.VISIBLE&&main.getAlpha()>0&&mainShadowStrength>.001f){
+   float sx=main.getScaleX(),sy=main.getScaleY();
+   aperture.drawElevationShadow(canvas,main.surfaceAperture,main.apertureWidth,main.apertureHeight,main.apertureRadius,
+     main.getX()+main.getPivotX()*(1-sx),main.getY()+main.getPivotY()*(1-sy),sx,sy,
+     mainShadowStrength*main.getAlpha(),getResources().getDisplayMetrics().density);
   }
   super.dispatchDraw(canvas);
  }
@@ -70,14 +90,17 @@ final class CanvasStage extends FrameLayout {
   // Live task surfaces are below the host window: drawing the main View later
   // cannot erase side chrome already painted over its transparent aperture.
   boolean belowMain=main!=null&&indexOfChild(child)<indexOfChild(main);
-  PreviewCard retiring=retiringCard;
-  boolean belowRetiring=retiring!=null&&child!=main&&child!=retiring;
+  int retiringAbove=0;
+  if(child!=main&&!retiringCards.isEmpty()){
+   int retiringIndex=retiringCards.indexOf(child);
+   retiringAbove=retiringIndex<0?retiringCards.size():retiringIndex;
+  }
   boolean project=child==projectedAdd;
-  if(!belowMain&&!belowRetiring&&!project)return super.drawChild(canvas,child,drawingTime);
+  if(!belowMain&&retiringAbove==0&&!project)return super.drawChild(canvas,child,drawingTime);
   int save=canvas.save();
   try{
    if(belowMain)clipOutside(canvas,main);
-   if(belowRetiring)clipOutside(canvas,retiring);
+   for(int i=0;i<retiringAbove;i++)clipOutside(canvas,retiringCards.get(i));
    if(project){
     // Transform outside the child's RenderNode so the original rectangular
     // bounds do not clip corners that project past the unwarped card.
@@ -100,11 +123,12 @@ final class CanvasStage extends FrameLayout {
   if(transition!=null)frames++;
   // A drag changes child RenderNode properties without rebuilding this display
   // list. Invalidate only when a projected child's placement actually changes.
-  long state=1;
+  long state=31L+Float.floatToIntBits(mainShadowStrength);
   for(int i=0;i<getChildCount();i++){
    View child=getChildAt(i);if(!(child instanceof PreviewCard)||((PreviewCard)child).surfaceAperture==null)continue;
+   PreviewCard card=(PreviewCard)child;
    state=31*state+System.identityHashCode(child);state=31*state+child.getVisibility();
-   for(float v:new float[]{child.getX(),child.getY(),child.getScaleX(),child.getScaleY(),child.getPivotX(),child.getPivotY(),child.getAlpha()})state=31*state+Float.floatToIntBits(v);
+   for(float v:new float[]{child.getX(),child.getY(),child.getScaleX(),child.getScaleY(),child.getPivotX(),child.getPivotY(),child.getAlpha(),card.retireScrimAlpha})state=31*state+Float.floatToIntBits(v);
   }
   if(state!=apertureTransforms){apertureTransforms=state;invalidate();}
   return true;

@@ -49,10 +49,10 @@ final class ArrivalController {
   void layoutAddCard(int[] box);
   void layoutCaption();
   void layoutCards(boolean animate);
-  void layoutCards(boolean animate,SwitchMotion<WorkbenchSlot> source);
   ViewTreeObserver.OnPreDrawListener motionFitListener();
   WorkbenchSlot pendingEntrance();
   void poseCard(WorkbenchSlot s,CardMotion.Pose pose,CardMotion.Pose target);
+  int[] presentationSize(WorkbenchSlot s);
   void raiseMain();
   void releaseEntranceCoverWhenDrawn();
   void releaseEntranceCoverAfterSourceCommit(String key,BooleanSupplier stillWaiting,Runnable finished);
@@ -60,6 +60,7 @@ final class ArrivalController {
   void resetCardTransform(WorkbenchSlot s);
   Resources resources();
   CardMotion.Pose rolePose(WorkbenchSlot s,float[] box,boolean preview);
+  boolean rotatePresentation(WorkbenchSlot s);
   void blockInput();
   void clearInputBlock();
   void resetPendingEntrance();
@@ -92,7 +93,7 @@ final class ArrivalController {
  int[][] arrivalFrom;
  CardMotion.Pose[] arrivalSources,arrivalTargets;
  String arrivalGeometry;
- boolean arrivalFromEdge,arrivalHungMain,arrivalOriginalPlus;
+ boolean arrivalFromEdge,arrivalHungMain,arrivalOriginalPlus,arrivalInPlace;
  private RecoveryCover retiringCover;
  private PickerIconDrawable pickerIconCover;
  private ArrivalMotion.DesktopPath pickerPath;
@@ -119,24 +120,34 @@ final class ArrivalController {
  boolean poseReplacementArrival(WorkbenchSlot old,WorkbenchSlot fresh,CardMotion.Pose oldPose,Bitmap oldFrame,boolean fromFullscreen){
   int[][] targets=host.cardGeometry().cards;
   Rect before=old.renderBounds,after=fresh.renderBounds;
-  if(oldFrame==null||oldFrame.isRecycled()||before.isEmpty()||after.isEmpty()
-    ||before.width()>=before.height()||after.width()>=after.height()
-    ||targets.length!=session.slots.size()||!ArrivalMotion.sameCardBox(oldPose.box,targets[session.primary]))return false;
+  if(fromFullscreen){
+   if(oldFrame==null||oldFrame.isRecycled()||before.isEmpty()||after.isEmpty()
+     ||before.width()>=before.height()||after.width()>=after.height()
+     ||targets.length!=session.slots.size()||!ArrivalMotion.sameCardBox(oldPose.box,targets[session.primary]))return false;
+  }else{
+   if(oldPose==null||after.isEmpty()||targets.length!=session.slots.size())return false;
+  }
   long deadline=SystemClock.uptimeMillis()+MotionSpec.ARRIVAL_UNLOCK_MS;
   if(!poseScreenArrivalUntil(fresh,fromFullscreen&&session.slots.size()>1,false,false,!fromFullscreen,deadline))return false;
-  int[] box=targets[session.primary];
-  RecoveryCover snapshot=new RecoveryCover(host.context());
-  snapshot.setBitmap(oldFrame);
-  snapshot.fit(CardMotion.sourceQuad(oldPose,before.width(),false),
-    CardMotion.localQuad(oldPose,box[2],box[3]),before.width(),before.height(),CardMotion.sourceRadius(oldPose));
-  FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(box[2],box[3],Gravity.TOP|Gravity.LEFT);
-  lp.leftMargin=box[0];lp.topMargin=box[1];
-  snapshot.setPivotX(box[2]*.5f);snapshot.setPivotY(box[3]*.5f);
-  snapshot.setTranslationZ(1f);
-  host.stage().addView(snapshot,lp);retiringCover=snapshot;retirementSpace=host.stage().cardSpace();
+  if(oldFrame!=null&&!oldFrame.isRecycled()&&!before.isEmpty()){
+   int[] box=fromFullscreen?targets[session.primary]:new int[]{
+     Math.round(oldPose.box[0]),Math.round(oldPose.box[1]),
+     Math.max(1,Math.round(oldPose.box[2])),Math.max(1,Math.round(oldPose.box[3]))};
+   RecoveryCover snapshot=new RecoveryCover(host.context());
+   snapshot.setBitmap(oldFrame);
+   boolean rotated=!fromFullscreen&&host.rotatePresentation(old);
+   int presentedW=rotated?host.presentationSize(old)[0]:before.width();
+   snapshot.fit(CardMotion.sourceQuad(oldPose,presentedW,rotated),
+     CardMotion.localQuad(oldPose,box[2],box[3]),before.width(),before.height(),CardMotion.sourceRadius(oldPose));
+   FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(box[2],box[3],Gravity.TOP|Gravity.LEFT);
+   lp.leftMargin=box[0];lp.topMargin=box[1];
+   snapshot.setPivotX(box[2]*.5f);snapshot.setPivotY(box[3]*.5f);
+   snapshot.setTranslationZ(1f);
+   host.stage().addView(snapshot,lp);retiringCover=snapshot;retirementSpace=host.stage().cardSpace();
+  }
   return true;
  }
- boolean replacementRetiring(){return retiringCover!=null;}
+ boolean replacementRetiring(){return retiringCover!=null||arrivalInPlace;}
  private void updateRetiringCover(float raw){
   if(retiringCover==null)return;
   float fraction=ArrivalMotion.replacementRetirement(raw);
@@ -150,21 +161,20 @@ final class ArrivalController {
  }
  boolean poseScreenArrivalUntil(WorkbenchSlot fresh,boolean fromEdge,boolean hungMain,boolean originalPlus,boolean inPlaceReplacement,long deadline){
   if(fresh==null||fresh.card==null||host.stage().getWidth()==0||session.slots.isEmpty())return false;
-  fresh.card.setAlpha(1f);
+  fresh.card.setAlpha(inPlaceReplacement&&host.stage().ownsSurfaceAperture?0f:1f);
   int[] loc=new int[2];host.stage().getLocationOnScreen(loc);
   Rect screen=host.windowManager().getCurrentWindowMetrics().getBounds();
   int[][] target=host.cardGeometry().cards;if(target.length!=session.slots.size())return false;
+  clearPickerBackground();
   pickerPath=null;
-  Bitmap iconImage=fresh.pickerReplacement&&fresh.pickerIconOrigin!=null&&host.stage().ownsSurfaceAperture?
-   LauncherPickerOrigin.image(fresh.pickerIconOrigin):null;
-  Rect icon=iconImage==null?null:pickerIcon(fresh);
+  Rect icon=fresh.pickerReplacement&&host.stage().ownsSurfaceAperture?pickerIcon(fresh):null;
   int freshIndex=session.slots.indexOf(fresh);
   if(icon!=null&&pickerPath==null&&freshIndex>=0){
    int[] end=target[freshIndex];
    int[] source=ArrivalMotion.desktopIconBox(icon.left,icon.top,icon.width(),icon.height());
    pickerPath=LauncherOpenChannels.path(fresh.pickerIconOrigin,source,new float[]{loc[0]+end[0],loc[1]+end[1],end[2],end[3]});
   }
-  boolean pickerSlide=fresh.pickerReplacement&&freshIndex==session.primary&&icon==null;
+  boolean directWithoutOrigin=fresh.pickerReplacement&&freshIndex==session.primary&&icon==null;
   boolean sideAdd=SideEntranceMotion.applies(freshIndex,session.primary,session.slots.size(),hungMain,originalPlus);
   int mode=host.effectiveMode(),railExtent=sideAdd?host.allocation()[session.primary][mode==PaneLayout.TOP_BOTTOM?1:0]:0;
   java.util.HashMap<WorkbenchSlot,Rect> edge=fromEdge?edgeRects(fresh,target,loc,screen,hungMain,originalPlus):new java.util.HashMap<>();
@@ -175,7 +185,7 @@ final class ArrivalController {
    WorkbenchSlot s=session.slots.get(i);Rect placed=edge.get(s);
    if(s==fresh){
     if(icon!=null)from[i]=new int[]{icon.left-loc[0],icon.top-loc[1],icon.width(),icon.height()};
-    else if(pickerSlide)from[i]=ArrivalMotion.pickerSlideStart(target[i],mode,host.stage().getWidth(),host.stage().getHeight());
+    else if(directWithoutOrigin)from[i]=target[i].clone();
     else if(inPlaceReplacement)from[i]=ArrivalMotion.replacementStart(target[i]);
     else if(sideAdd)from[i]=SideEntranceMotion.start(target[i],mode,railExtent,target[i][0]>host.stage().getWidth()/2);
     else from[i]=new int[]{-loc[0],-loc[1],Math.max(1,screen.width()),Math.max(1,screen.height())};
@@ -186,10 +196,10 @@ final class ArrivalController {
    s.motionFromRadius=s==fresh&&!inPlaceReplacement?(sideAdd?Ui.dp(host.context(),Ui.SIDE_RADIUS):0f):Ui.dp(host.context(),mainRadius?Ui.MAIN_RADIUS:Ui.SIDE_RADIUS);
    if(s==fresh&&icon!=null)s.motionFromRadius=fresh.pickerIconOrigin.getFloat("openRadius");
    int[] r=target[i];targets[i]=host.rolePose(s,new float[]{r[0],r[1],r[2],r[3]},i!=session.primary);
-   boolean translate=s==fresh&&(sideAdd||pickerSlide);
+   boolean translate=s==fresh&&(sideAdd||directWithoutOrigin);
    CardMotion.Pose shape=translate?targets[i]:hungMain&&s!=fresh?host.hangReturnPose(s):null;
    if(shape==null)shape=host.rolePose(s,new float[]{from[i][0],from[i][1],from[i][2],from[i][3]},s!=fresh&&!mainRadius);
-   if(pickerSlide&&s==fresh)s.motionFromRadius=shape.radius;
+   if(directWithoutOrigin&&s==fresh)s.motionFromRadius=shape.radius;
    sources[i]=ArrivalMotion.atBox(shape,from[i],s.motionFromRadius);
   }
   // Own the whole source frame before any resize/reparent can inspect a new role.
@@ -199,10 +209,10 @@ final class ArrivalController {
   host.raiseMain();
   clearPickerIconCover();
   arrivalSlot=fresh;arrivalFrom=from;arrivalSources=sources;arrivalTargets=targets;screenArrival=true;hangEntranceDue=true;host.blockInput();
-  if(icon!=null)preparePickerIconCover(iconImage,sources[freshIndex],targets[freshIndex]);
-  arrivalGeometry=arrivalGeometryKey();arrivalFromEdge=fromEdge;arrivalHungMain=hungMain;arrivalOriginalPlus=originalPlus;
-  arrivalScene=pickerSlide?MotionSpec.Scene.PICKER_SLIDE:sideAdd?MotionSpec.Scene.SIDE_ADD:
-   (host.hangReplace()||fresh.pickerReplacement)?MotionSpec.Scene.REPLACE:MotionSpec.Scene.ADD;
+  if(icon!=null)preparePickerIconCover(fresh.pickerIconOrigin,sources[freshIndex],targets[freshIndex]);
+  arrivalGeometry=arrivalGeometryKey();arrivalFromEdge=fromEdge;arrivalHungMain=hungMain;arrivalOriginalPlus=originalPlus;arrivalInPlace=inPlaceReplacement;
+  arrivalScene=sideAdd?MotionSpec.Scene.SIDE_ADD:
+   (inPlaceReplacement||host.hangReplace()||fresh.pickerReplacement)?MotionSpec.Scene.REPLACE:MotionSpec.Scene.ADD;
   long prepared=SystemClock.uptimeMillis(),waitMs=Math.max(0L,deadline-prepared);
   arrivalToken=arrivalRun.begin(prepared,waitMs);
   if(host.entranceCover()!=null)host.entranceCover().holdForArrival(arrivalRun.waitingDeadline(arrivalToken));
@@ -226,8 +236,8 @@ final class ArrivalController {
   float[] box=pickerPath.latest().box(0,0);
   return new Rect(Math.round(box[0]),Math.round(box[1]),Math.round(box[0]+box[2]),Math.round(box[1]+box[3]));
  }
- private void preparePickerIconCover(Bitmap icon,CardMotion.Pose source,CardMotion.Pose target){
-  pickerIconCover=new PickerIconDrawable(host.resources(),icon);
+ private void preparePickerIconCover(Bundle origin,CardMotion.Pose source,CardMotion.Pose target){
+  pickerIconCover=new PickerIconDrawable(origin);
   host.stage().getOverlay().add(pickerIconCover);
   updatePickerIconCover(source,source,target);
  }
@@ -236,22 +246,22 @@ final class ArrivalController {
   placePickerIcon(pose,alpha);
  }
  private void placePickerIcon(CardMotion.Pose pose,float alpha){
-  arrivalSlot.card.setAlpha(alpha);
-  if(alpha>=1f&&pickerPath==null){clearPickerIconCover();return;}
-  float[] box=pose.box;
-  if(pickerPath!=null&&pickerPath.available()){
-   pickerIconCover.placePreview(box,pose.radius,0f,null);
-  }else{
-   int[] icon=ArrivalMotion.desktopIconBox(box[0],box[1],box[2],box[3]);
-   pickerIconCover.place(icon[0],icon[1],icon[2],icon[3]);
+  arrivalSlot.card.setAlpha(1f);
+  if(alpha>=1f){
+   if(pickerPath==null)clearPickerIconCover();
+   else pickerIconCover.setAlpha(0);
+   return;
   }
-  pickerIconCover.setAlpha(Math.round(255*(1f-alpha)));
+  pickerIconCover.placeHostOverlay(pose.box,pose.radius,Math.round(255*(1f-alpha)));
  }
  private void clearPickerIconCover(){
   if(pickerIconCover==null)return;
   host.stage().getOverlay().remove(pickerIconCover);
   pickerIconCover=null;
   if(arrivalSlot!=null&&arrivalSlot.card!=null)arrivalSlot.card.setAlpha(1f);
+ }
+ private void clearPickerBackground(){
+  if(host.stage().getParent() instanceof PickerBackdrop.Root)((PickerBackdrop.Root)host.stage().getParent()).show(null);
  }
  private void finishPickerIcon(){
   clearPickerIconCover();
@@ -333,19 +343,28 @@ final class ArrivalController {
   final ValueAnimator expected=host.animation();
   final float[] retirementTime={0f};
   final long[] playbackDuration={total};
+  final boolean[] sidesDirty={true},sidesSettled={false};
+  final boolean fromEdge=arrivalFromEdge,inPlace=arrivalInPlace;
   arrivalFitFailures=0;
   host.removeMotionFitListener();
   host.setMotionFitListener(()->{
    if(screenArrival&&arrivalToken==token&&!host.closing()&&!host.stopped()&&!host.backgrounded()){
     boolean following=desktop!=null&&desktop.available()&&arrivalRun.waiting(token);
     if(following){
+     HandoffCover cover=host.entranceCover();
+     long now=android.view.animation.AnimationUtils.currentAnimationTimeMillis();
+     if(cover!=null)cover.syncPickerPath(now);
+     else if(desktop.elapsed(now)>desktop.lastPreludeTime())desktop.prelude(now);
      poseDesktopPrelude(desktop,screenOrigin,arriving,from[arrivingIndex],to[arrivingIndex]);
+     if(fromEdge)poseDesktopSides(desktop,current,arriving,from,to,scene,total);
      host.stage().postInvalidateOnAnimation();
     }
+    boolean fitAll=following?fromEdge:(desktopStart[0]==null||sidesDirty[0]);
     try(SurfaceControl.Transaction fit=new SurfaceControl.Transaction()){
-     boolean ready=true;for(WorkbenchSlot s:current)if(!following||s==arriving)ready&=host.writeLeashFit(s,fit);
+     boolean ready=true;for(WorkbenchSlot s:current)if(fitAll||s==arriving)ready&=host.writeLeashFit(s,fit);
      if(ready){
       host.submitMotionFit(fit);
+      if(!following&&desktopStart[0]!=null&&sidesSettled[0])sidesDirty[0]=false;
       updateRetiringCover(retirementTime[0]);
      }else if(!arrivalRun.waiting(token))arrivalFitFailures++;
     }catch(Throwable e){if(!arrivalRun.waiting(token))arrivalFitFailures++;Log.w(TAG,"arrival_frame_fit_failed token="+token,e);}
@@ -357,43 +376,51 @@ final class ArrivalController {
   host.animation().addUpdateListener(a->{float raw=(Float)a.getAnimatedValue();
    if(host.animation()!=a||!arrivalRun.running(token))return;
    long now=SystemClock.uptimeMillis();if(arrivalLastFrame>0)arrivalFrameGap=Math.max(arrivalFrameGap,now-arrivalLastFrame);arrivalLastFrame=now;arrivalFrames++;
-   float elapsed=raw*playbackDuration[0],sceneTime=Math.min(1f,elapsed/total);
+   float elapsed=raw*playbackDuration[0],sceneTime=playbackDuration[0]<=0?1f:Math.min(1f,elapsed/total);
+   float travelTime=desktopStart[0]!=null?desktop.sinceHandoff(android.view.animation.AnimationUtils.currentAnimationTimeMillis(),elapsed):elapsed;
+   float unifiedSide=desktopStart[0]!=null?desktop.sideProgress(travelTime,total):sceneTime;
+   if(desktopStart[0]!=null&&(!fromEdge||unifiedSide>=1f)){
+    if(!sidesSettled[0]){sidesSettled[0]=true;sidesDirty[0]=true;}
+   }else sidesDirty[0]=true;
    for(int i=0;i<current.size()&&i<from.length&&i<to.length;i++)if(current.get(i).card!=null){
-    int position=MotionSpec.entrancePosition(i,arrivalPrimary);
-    boolean freshSide=scene==MotionSpec.Scene.SIDE_ADD&&current.get(i)==arriving;
-    float local=ArrivalMotion.localTime(sceneTime,scene,position,freshSide,arrivalMode);
-    if(local>0f&&!moving[i]){moving[i]=true;Log.i(TAG,"arrive_card_start slot="+current.get(i).id+" position="+position+" primary="+(i==arrivalPrimary)+" delay_ms="+(freshSide?MotionSpec.SIDE_ADD_DELAY_MS:MotionSpec.delayFor(scene,position))+" elapsed_ms="+Math.round(elapsed));}
     WorkbenchSlot slot=current.get(i);
+    boolean spring=slot==arriving&&desktopStart[0]!=null;
+    if(!spring&&desktopStart[0]!=null&&sidesSettled[0]&&!sidesDirty[0])continue;
+    int position=MotionSpec.entrancePosition(i,arrivalPrimary);
+    boolean freshSide=scene==MotionSpec.Scene.SIDE_ADD&&slot==arriving;
+    float local=desktopStart[0]!=null?unifiedSide:ArrivalMotion.localTime(sceneTime,scene,position,freshSide,arrivalMode);
+    if(local>0f&&!moving[i]){moving[i]=true;Log.i(TAG,"arrive_card_start slot="+slot.id+" position="+position+" primary="+(i==arrivalPrimary)+" delay_ms="+(freshSide?MotionSpec.SIDE_ADD_DELAY_MS:MotionSpec.delayFor(scene,position))+" elapsed_ms="+Math.round(elapsed));}
     CardMotion.Pose source=from[i];
     CardMotion.Pose pose;
-    boolean spring=slot==arriving&&desktopStart[0]!=null;
     float reveal=0f;
     if(spring){
      source=desktopStart[0];
-     ArrivalMotion.DesktopFrame sample=desktop.follow(elapsed);
+     ArrivalMotion.DesktopFrame sample=desktop.follow(travelTime);
      float[] box=sample.box(screenOrigin[0],screenOrigin[1]);
      reveal=desktop.windowAlpha(box);
      CardMotion.Pose shape=CardMotion.between(source,to[i],reveal);
-     pose=ArrivalMotion.atBox(shape,box,desktop.radius(desktop.lastPreludeTime()+elapsed,to[i].radius));
+     pose=ArrivalMotion.atBox(shape,box,desktop.radius(desktop.lastPreludeTime()+travelTime,to[i].radius));
      if(Log.isLoggable("WindowDeckMotion",Log.DEBUG))
-      Log.d("WindowDeckMotion","picker_host elapsed_ms="+elapsed+" center_size="+Arrays.toString(sample.value)
+      Log.d("WindowDeckMotion","picker_host elapsed_ms="+travelTime+" center_size="+Arrays.toString(sample.value)
        +" velocity_px_ms="+Arrays.toString(sample.velocity));
     }else pose=ArrivalMotion.frame(source,to[i],local,
-     scene==MotionSpec.Scene.PICKER_SLIDE&&slot!=arriving?MotionSpec.Scene.REPLACE:scene);
+     scene);
     host.poseCard(slot,pose,to[i]);
+    if(inPlace&&slot==arriving&&host.stage().ownsSurfaceAperture)
+     slot.card.setAlpha(ArrivalMotion.replacementEnterAlpha(local));
     if(slot==arriving&&pickerIconCover!=null){
      if(spring)placePickerIcon(pose,reveal);
      else updatePickerIconCover(source,pose,to[i]);
     }
    }
-   retirementTime[0]=sceneTime;host.stage().invalidate();});
+   retirementTime[0]=desktopStart[0]!=null?unifiedSide:sceneTime;host.stage().invalidate();});
   host.animation().addListener(new AnimatorListenerAdapter(){public void onAnimationEnd(Animator a){
    Log.i(TAG,"arrive_animation_end token="+token+" current="+(host.animation()==a)+" phase="+arrivalRun.phase());
    if(host.animation()!=a)return;
    if(!arrivalRun.settle(token,SystemClock.uptimeMillis(),MotionSpec.ARRIVAL_UNLOCK_MS)){checkArrivalDeadline();return;}
    host.setAnimation(null);host.blockInput();host.stage().watch("arrival_"+token);retirementTime[0]=1f;
    clearPickerIconCover();
-   for(int i=0;i<current.size();i++){host.poseCard(current.get(i),to[i],to[i]);host.inputRole(current.get(i),i==session.primary);}
+   for(int i=0;i<current.size();i++){if(current.get(i).card!=null)current.get(i).card.setAlpha(1f);host.poseCard(current.get(i),to[i],to[i]);host.inputRole(current.get(i),i==session.primary);}
    handler.removeCallbacks(arrivalUnlock);handler.postDelayed(arrivalUnlock,arrivalRun.remaining(SystemClock.uptimeMillis()));
    Log.i(TAG,"arrive_settling token="+token+" task="+(arrivalSlot==null?-1:arrivalSlot.taskId));
    settleArrivalFrame(token,true);
@@ -411,9 +438,12 @@ final class ArrivalController {
    if(host.entranceCover()!=null){host.releaseEntranceCoverWhenDrawn();handler.postDelayed(this,MotionSpec.SURFACE_RETRY_MS);return;}
    long runBudget=total+MotionSpec.FRAME_TIMEOUT_MS;
    if(desktop!=null&&desktop.available()){
+    long now=android.view.animation.AnimationUtils.currentAnimationTimeMillis();
+    if(desktop.elapsed(now)>desktop.lastPreludeTime())desktop.prelude(now);
     desktopStart[0]=poseDesktopPrelude(desktop,screenOrigin,arriving,from[arrivingIndex],to[arrivingIndex]);
+    if(fromEdge)poseDesktopSides(desktop,current,arriving,from,to,scene,total);
     desktop.retarget(to[arrivingIndex].box,screenOrigin[0],screenOrigin[1]);
-    playbackDuration[0]=Math.max(total,desktop.settleMillis());
+    playbackDuration[0]=desktop.remainingDuration(fromEdge&&current.size()>1,total);
     expected.setDuration(playbackDuration[0]);
     runBudget=Math.round(playbackDuration[0]*desktop.timeScale())+MotionSpec.FRAME_TIMEOUT_MS;
    }
@@ -426,7 +456,7 @@ final class ArrivalController {
     Log.i(TAG,"picker_icon_motion_continued center_size="+Arrays.toString(frame.value)+" velocity_px_ms="+Arrays.toString(frame.velocity));
    }
    expected.start();
-   String curve=desktopStart[0]!=null?"launcher_open_channels":scene==MotionSpec.Scene.PICKER_SLIDE?"picker_slide_side_spring":scene==MotionSpec.Scene.SIDE_ADD?"vivo_side_critical":
+   String curve=desktopStart[0]!=null?"launcher_open_channels":scene==MotionSpec.Scene.SIDE_ADD?"vivo_side_critical":
     scene==MotionSpec.Scene.MULTI_WINDOW?"coui_geometry":"c17_rapid_path";
    Log.i(TAG,"arrive_animation_start token="+token+" slots="+current.size()+" scene="+scene+" duration_ms="+playbackDuration[0]+" side_travel_ms="+(scene==MotionSpec.Scene.SIDE_ADD?SideEntranceMotion.travelMs(arrivalMode):0)+" curve="+curve);
   }};
@@ -438,6 +468,8 @@ final class ArrivalController {
     if(++waits[0]==30)for(WorkbenchSlot s:current)try{Log.w(TAG,"arrival_surface_wait slot="+s.id+" task="+s.taskId+" draw="+host.taskDrawState(s)+" "+s.drawDetail+" stage_layout="+host.stage().isLayoutRequested()+" card_layout="+s.card.isLayoutRequested()+" surface_layout="+s.surface.isLayoutRequested()+" holder_valid="+((SurfaceView)s.surface).getHolder().getSurface().isValid());}catch(Throwable e){Log.w(TAG,"arrival_surface_wait_failed",e);}
     handler.postDelayed(this,MotionSpec.SURFACE_RETRY_MS);return;
    }
+   if(desktop!=null&&host.entranceCover()!=null&&host.stage().getParent() instanceof PickerBackdrop.Root)
+    host.entranceCover().continuePickerBackground((PickerBackdrop.Root)host.stage().getParent());
    try(SurfaceControl.Transaction fit=new SurfaceControl.Transaction()){
     for(WorkbenchSlot s:current)if(!host.writeLeashFit(s,fit))throw new IllegalStateException("Unfitted arrival slot "+s.id);
     fit.addTransactionCommittedListener((Executor)handler::post,()->{
@@ -459,6 +491,15 @@ final class ArrivalController {
   handler.post(prepare);
   Log.i(TAG,"arrive_waiting_surfaces slots="+current.size());
 }
+ private void poseDesktopSides(ArrivalMotion.DesktopPath path,List<WorkbenchSlot> slots,WorkbenchSlot arriving,
+   CardMotion.Pose[] from,CardMotion.Pose[] to,MotionSpec.Scene scene,long sideDuration){
+  float local=path.sideProgress(0f,sideDuration);
+  for(int i=0;i<slots.size()&&i<from.length&&i<to.length;i++){
+   WorkbenchSlot slot=slots.get(i);
+   if(slot==arriving||slot.card==null)continue;
+   host.poseCard(slot,ArrivalMotion.frame(from[i],to[i],local,scene),to[i]);
+  }
+ }
  private CardMotion.Pose poseDesktopPrelude(ArrivalMotion.DesktopPath path,int[] origin,
    WorkbenchSlot slot,CardMotion.Pose source,CardMotion.Pose target){
   float[] box=path.latest().box(origin[0],origin[1]);
@@ -478,7 +519,10 @@ final class ArrivalController {
   }
  }
  void finishArrival(String result){
-  if(!"completed".equals(result))arrivalRun.cancel();
+  if(!"completed".equals(result)){
+   arrivalRun.cancel();
+   clearPickerBackground();
+  }
   Log.i(TAG,"arrive_result result="+result+" token="+arrivalToken+" task="+(arrivalSlot==null?-1:arrivalSlot.taskId));
   Log.i(TAG,"arrive_motion_frames callbacks="+arrivalFrames+" max_gap_ms="+arrivalFrameGap+" fit_failures="+arrivalFitFailures+" owner=ui_animator");
   host.stage().stopWatching();
@@ -487,7 +531,7 @@ final class ArrivalController {
   if(host.animation()!=null){ValueAnimator old=host.animation();host.setAnimation(null);old.cancel();}
   boolean locked=screenArrival||host.pendingEntrance()!=null||host.settlingInput();
   finishPickerIcon();
-  screenArrival=false;hangEntranceDue=false;arrivalSlot=null;arrivalFrom=null;arrivalSources=null;arrivalTargets=null;
+  screenArrival=false;hangEntranceDue=false;arrivalInPlace=false;arrivalSlot=null;arrivalFrom=null;arrivalSources=null;arrivalTargets=null;
   host.resetPendingEntrance();host.setSettlingInput(false);
   clearRetiringCover();host.clearInputBlock();host.closeEntranceCover("arrival_"+result);
   for(WorkbenchSlot s:session.slots)if(s.card!=null){s.motionPose=null;host.resetCardTransform(s);}
@@ -542,7 +586,7 @@ final class ArrivalController {
    public void closeCover(){host.closeEntranceCover("arrival_cancelled");}
    public void clearHangFrame(){host.clearHangSourceFrame();}
    public void clearHangGeometry(){host.clearHangReturnGeometry();}
-   public void clearFields(){clearRetiringCover();finishPickerIcon();screenArrival=false;hangEntranceDue=false;arrivalSlot=null;arrivalFrom=null;arrivalSources=null;arrivalTargets=null;}
+   public void clearFields(){clearPickerBackground();clearRetiringCover();finishPickerIcon();screenArrival=false;hangEntranceDue=false;arrivalInPlace=false;arrivalSlot=null;arrivalFrom=null;arrivalSources=null;arrivalTargets=null;}
    public void resetPoses(){for(WorkbenchSlot s:session.slots)if(s.card!=null)host.resetCardTransform(s);}
   },preservePose);
  }

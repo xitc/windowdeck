@@ -46,7 +46,14 @@ final class CornerSwipeHook {
    contract=new CornerGestureContract(loader,handler,panel);
    hooks.add(XposedBridge.hookMethod(contract.serviceInput,new XC_MethodHook(){
     @Override protected void beforeHookedMethod(MethodHookParam p){
-     if(!(p.args[0] instanceof MotionEvent)||(!CornerEntrySettings.enabled()&&current==null))return;
+     if(!(p.args[0] instanceof MotionEvent))return;
+     MotionEvent motion=(MotionEvent)p.args[0];
+     try{
+      if(motion.isFromSource(android.view.InputDevice.SOURCE_TOUCHSCREEN)&&(Integer)contract.eventDisplay.invoke(motion)==0)
+       LiveWorkbenchState.dockInput(motion,CornerSwipeHook::display);
+     }catch(Throwable e){Log.w("WindowDeck","dock_input_failed",e);}
+     if(!CornerEntrySettings.enabled()&&current==null&&
+       !(contract.modern&&((MotionEvent)p.args[0]).getActionMasked()==MotionEvent.ACTION_DOWN))return;
      try{
       MotionEvent event=(MotionEvent)p.args[0];
       if(!event.isFromSource(android.view.InputDevice.SOURCE_TOUCHSCREEN)||(Integer)contract.eventDisplay.invoke(event)!=0)return;
@@ -59,7 +66,34 @@ final class CornerSwipeHook {
    hooks.add(XposedBridge.hookMethod(contract.input,new XC_MethodHook(){
     @Override protected void beforeHookedMethod(MethodHookParam p){
      if(!(p.args[0] instanceof MotionEvent))return;
-     try{input(p);}catch(Throwable e){fail("input",e);}
+     try{
+      MotionEvent up=(MotionEvent)p.args[0];
+      if(contract.modern&&LiveWorkbenchState.holdDockMove(up,p.thisObject,contract)){
+       p.setResult(null);
+       return;
+      }
+      if(contract.modern){
+       MotionEvent home=LiveWorkbenchState.dockHomeEvent(up,p.thisObject);
+       if(home!=null){
+        p.args[0]=home;
+        p.setObjectExtra("windowdeck_corner_cancel",home);
+        return;
+       }
+      }
+      if(contract.modern&&LiveWorkbenchState.dockRelease(up)){
+       Object handler=contract.interaction.get(p.thisObject);
+       int task=handler==null?-1:(Integer)contract.runningTask.invoke(contract.gestureState.get(handler));
+       boolean owned=LiveWorkbenchState.finishDockSwipe(task);
+       Log.i("WindowDeck","dock_release task="+task+" owned="+owned);
+       if(owned){
+        MotionEvent cancel=MotionEvent.obtain(up);
+        cancel.setAction(MotionEvent.ACTION_CANCEL);
+        p.args[0]=cancel;
+        p.setObjectExtra("windowdeck_corner_cancel",cancel);
+       }
+      }
+      input(p);
+     }catch(Throwable e){fail("input",e);}
     }
     @Override protected void afterHookedMethod(MethodHookParam p){
      if(!(p.args[0] instanceof MotionEvent))return;
@@ -109,6 +143,14 @@ final class CornerSwipeHook {
      +" input="+contract.serviceInput.getName()+" rotations=0,1,3");return true;
   }catch(Throwable e){for(XC_MethodHook.Unhook hook:hooks)hook.unhook();contract=null;installed=false;Log.w("WindowDeck","corner_entry_contract_unavailable native_swipe=true",e);return false;}
  }
+ private static java.lang.ref.WeakReference<Object> downConsumer=new java.lang.ref.WeakReference<>(null);
+ private static int downRotation=-1;
+ static int sourceRotation(Object handler,int fallback){
+  Object consumer=downConsumer.get();
+  try{if(consumer!=null&&contract.interaction.get(consumer)==handler&&CornerTouch.supported(downRotation))return downRotation;}
+  catch(IllegalAccessException ignored){}
+  return fallback;
+ }
  static boolean available(){return installed;}
  static long revision(){return revision;}
  static boolean mode(Context context,int rotation){
@@ -145,6 +187,11 @@ final class CornerSwipeHook {
   if(action==MotionEvent.ACTION_DOWN){
    if(current!=null){if(!current.handedOff)finish(current,"next_down");else{restorePanel(current);current=null;}}
    Context context=(Context)p.thisObject;
+   if(contract.modern){
+    CornerTouch original=touch(event);
+    downConsumer=new java.lang.ref.WeakReference<>(p.thisObject);
+    downRotation=original!=null&&original.valid()?original.rotation:-1;
+   }
    if(!canStart(context,event))return;
    CornerTouch down=touch(event);
    current=new Session(p.thisObject,context,new CornerGesture(down.width,down.height,context.getResources().getDisplayMetrics().density,down.x,down.y,ViewConfiguration.get(context).getScaledTouchSlop()),down);

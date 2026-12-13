@@ -100,7 +100,10 @@ final class PortraitRecentsHandoff {
  private final Rect fromCrop;
  private final int[] target,addBox;
  private final float[] addQuad;
+ private final boolean sideRight;
  private float progress,wallpaperStartTime;
+ private final RectF currentCard=new RectF();
+ private float currentCardRadius;
  private final float fromRadius,toRadius;
  private final Method matrix,radius;
  private final long released;
@@ -168,9 +171,10 @@ final class PortraitRecentsHandoff {
    Method round=SurfaceControl.Transaction.class.getDeclaredMethod("setCornerRadius",SurfaceControl.class,float.class);
    matrix.setAccessible(true);round.setAccessible(true);
    int[] add=LandscapeEntrance.screenBox(layout.add,bars.left,top);
-   // A transparent preview is above Recents; leave any overlapping chrome to the host.
+   // AddPreview clips out the live main card's rounded rect on each frame, so it can
+   // slide in synchronously even when release bounds or 130% main cards overlap the rail.
    float[] addQuad=null;
-   if(sideRight?from.right<=add[0]&&target[2]<=add[0]:from.left>=add[2]&&target[0]>=add[2]){
+   if(add[2]>add[0]&&add[3]>add[1]){
     int w=add[2]-add[0],h=add[3]-add[1];
     addQuad=settings.getBoolean(SideWindowSettings.PREF,AtomicPresentation.DEFAULT)&&supportsPerspective()?
       CardPerspective.railTargetQuad(w,h,PaneLayout.LEFT_RIGHT,context.getResources().getDisplayMetrics().density,
@@ -183,7 +187,7 @@ final class PortraitRecentsHandoff {
     diagnostics=HandoffDiagnostics.begin(context.getApplicationContext(),released);
     diagnostics.geometry(HandoffDiagnostics.Event.SOURCE_GEOMETRY,from);
    }
-   PortraitRecentsHandoff run=new PortraitRecentsHandoff(context,display,controller,simulator,candidate,source,from,crop,radius,target,add,addQuad,matrix,round,released,diagnostics,recents,launcher175);
+   PortraitRecentsHandoff run=new PortraitRecentsHandoff(context,display,controller,simulator,candidate,source,from,crop,radius,target,add,addQuad,sideRight,matrix,round,released,diagnostics,recents,launcher175);
    run.wallpaperPreparation=wallpaper;
    diagnostics.record(HandoffDiagnostics.Event.PATH,launcher175?"launcher175_live_recents":"live_recents");
    try{run.begin();}
@@ -200,12 +204,13 @@ final class PortraitRecentsHandoff {
  }
 
  private PortraitRecentsHandoff(Context context,Display display,Object controller,Object simulator,SwipeCandidate.Match candidate,
-   SwipeSourceFrame.Capture source,RectF from,float[] crop,float fromRadius,int[] target,int[] addBox,float[] addQuad,Method matrix,Method radius,long released,HandoffDiagnostics diagnostics,Recents recents,boolean launcher175){
+   SwipeSourceFrame.Capture source,RectF from,float[] crop,float fromRadius,int[] target,int[] addBox,float[] addQuad,boolean sideRight,Method matrix,Method radius,long released,HandoffDiagnostics diagnostics,Recents recents,boolean launcher175){
   this.context=context;this.display=display;this.controller=controller;this.simulator=simulator;
   this.recents=recents;this.launcher175=launcher175;
   this.candidate=candidate;this.source=source;
   this.from=new RectF(from);fromCrop=new Rect(Math.round(crop[0]),Math.round(crop[1]),Math.round(crop[2]),Math.round(crop[3]));
-  this.fromRadius=fromRadius;this.target=target;this.addBox=addBox;this.addQuad=addQuad;toRadius=Ui.dp(context,Ui.MAIN_RADIUS);
+  this.fromRadius=fromRadius;this.target=target;this.addBox=addBox;this.addQuad=addQuad;this.sideRight=sideRight;toRadius=Ui.dp(context,Ui.MAIN_RADIUS);
+  currentCard.set(from);currentCardRadius=fromRadius;
   this.matrix=matrix;this.radius=radius;this.diagnostics=diagnostics;this.released=released;
   deadline=new PortraitHandoffDeadline(candidate.task,released,MotionSpec.COVER_TIMEOUT_MS);
  }
@@ -217,16 +222,16 @@ final class PortraitRecentsHandoff {
    Bitmap pixels=null;
    try{
     pixels=LiveTaskContent.captureFrame(source.leash,source.width,source.height,source.height);
-    Bitmap buffer=HandoffCover.taskFrame(pixels)?pixels.copy(Bitmap.Config.HARDWARE,false):null;
+    Bitmap buffer=HandoffCapture.taskFrame(pixels)?pixels.copy(Bitmap.Config.HARDWARE,false):null;
     main.post(()->{
-     if(closed){HandoffCover.recycle(buffer);return;}
+     if(closed){HandoffCapture.recycle(buffer);return;}
      if(buffer==null||buffer.getWidth()!=source.width||buffer.getHeight()!=source.height){
-      HandoffCover.recycle(buffer);finish(HandoffProtocol.FAILED,"source_pixels");return;
+      HandoffCapture.recycle(buffer);finish(HandoffProtocol.FAILED,"source_pixels");return;
      }
      snapshot=buffer;sendPose();
     });
    }catch(Throwable e){main.post(()->finish(HandoffProtocol.FAILED,"source_capture"));}
-   finally{HandoffCover.recycle(pixels);source.leash.release();}
+   finally{HandoffCapture.recycle(pixels);source.leash.release();}
   },"windowdeck-recents-pixels");
   try{captureThread.start();}
   catch(Throwable e){source.leash.release();throw e;}
@@ -274,7 +279,7 @@ final class PortraitRecentsHandoff {
   main.post(()->{
    if(closed)return;
    if(addQuad!=null||wallpaperPreparation!=null){
-    addPreview=HandoffCover.createAddPreview(context,addBox,addQuad,progress);
+    addPreview=HandoffCover.createAddPreview(context,addBox,addQuad,progress,sideRight,source.width,currentCard,currentCardRadius);
     if(!addPreview.isClosed())Log.i(TAG,"portrait_recents_add_preview task="+candidate.task+" ms="+elapsed());
    }
    try{
@@ -312,12 +317,14 @@ final class PortraitRecentsHandoff {
    });
    RectF card=new RectF(blend(from.left,target[0],f),blend(from.top,target[1],f),
      blend(from.right,target[2],f),blend(from.bottom,target[3],f));
+   float cardRadius=blend(fromRadius,toRadius,f);
+   currentCard.set(card);currentCardRadius=cardRadius;
    boolean merged=false;
    if(!closed&&wallpaper!=null&&addPreview!=null&&(wallpaperDrawn||time<0.65f)){
     float backdropClock=launcher175?f:time;
     if(!wallpaperDrawn)wallpaperStartTime=backdropClock;
     float backdropTime=wallpaperStartTime<1?(backdropClock-wallpaperStartTime)/(1-wallpaperStartTime):1;
-    merged=addPreview.drawEntranceWallpaper(wallpaper,source.width,source.height,card,blend(fromRadius,toRadius,f),backdropTime,tx);
+    merged=addPreview.drawEntranceWallpaper(wallpaper,source.width,source.height,card,cardRadius,backdropTime,tx);
    }
    if(merged){
     if(!wallpaperDrawn)Log.i(TAG,"portrait_recents_wallpaper_start task="+candidate.task+" progress="+f);
@@ -335,7 +342,7 @@ final class PortraitRecentsHandoff {
    }
   }
   progress=f;
-  if(addPreview!=null)addPreview.updateAddPreview(f);
+  if(addPreview!=null)addPreview.updateAddPreview(f,currentCard,currentCardRadius);
  }
 
  private void receive(int code,Bundle data){
@@ -404,7 +411,7 @@ final class PortraitRecentsHandoff {
    pose.putParcelable(HandoffProtocol.SNAPSHOT_COLOR_SPACE,new ParcelableColorSpace(snapshot.getColorSpace()));
    hostReply.send(HandoffProtocol.POSE_QUERY,pose);poseSent=true;
   }catch(Exception e){Log.w(TAG,"portrait_recents_pose_failed",e);finish(HandoffProtocol.FAILED,"pose_send");}
-  finally{HandoffCover.recycle(snapshot);snapshot=null;}
+  finally{HandoffCapture.recycle(snapshot);snapshot=null;}
  }
 
  private void prepareTerminalCover(){
@@ -419,11 +426,11 @@ final class PortraitRecentsHandoff {
    int displayId=display.getDisplayId();
    SurfaceControl previewLayer=addPreview==null||terminalWallpaper?null:addPreview.previewLayer();
    new Thread(()->{
-    Bitmap withoutPreview=HandoffCover.captureNow(displayId,previewLayer);
+    Bitmap withoutPreview=HandoffCapture.captureNow(displayId,previewLayer);
     if(withoutPreview!=null){
      main.post(()->attachTerminalCover(withoutPreview,previewLayer!=null));return;
     }
-    Bitmap fallback=previewLayer==null?null:HandoffCover.captureNow(displayId);
+    Bitmap fallback=previewLayer==null?null:HandoffCapture.captureNow(displayId);
     main.post(()->attachTerminalCover(fallback,false));
    },"windowdeck-recents-terminal").start();
   }));
@@ -431,13 +438,13 @@ final class PortraitRecentsHandoff {
 
  private void attachTerminalCover(Bitmap frame,boolean redrawAdd){
   if(closed||!ownsSource()){
-   HandoffCover.recycle(frame);
+   HandoffCapture.recycle(frame);
    if(!closed)finish(HandoffProtocol.FAILED,"source_changed");
    return;
   }
   if(frame==null){terminalCoverUnavailable("capture");return;}
   HandoffCover cover=HandoffCover.createTerminal(context,frame);
-  if(redrawAdd)cover.drawAddPreview(context,addBox,addQuad,1);
+  if(redrawAdd)cover.drawAddPreview(context,addBox,addQuad,1,sideRight,source.width,new RectF(target[0],target[1],target[2],target[3]),toRadius);
   terminalCover=cover;
   cover.onClosed(reason->{
    if(terminalCover!=cover)return;
@@ -531,7 +538,7 @@ final class PortraitRecentsHandoff {
   source.closeVisibility();
   closeAddPreview();
   closeTerminalCover(reason);
-  HandoffCover.recycle(snapshot);snapshot=null;wallpaper=null;wallpaperPreparation=null;
+  HandoffCapture.recycle(snapshot);snapshot=null;wallpaper=null;wallpaperPreparation=null;
   if(result!=HandoffProtocol.READY&&hostReply!=null)hostReply.send(HandoffProtocol.FAILED,Bundle.EMPTY);
   Log.i(TAG,"portrait_recents_result task="+candidate.task+" result="+result+" reason="+reason+" ms="+elapsed());
   Log.i(TAG,"swipe_handoff_result result="+result+" task="+candidate.task);

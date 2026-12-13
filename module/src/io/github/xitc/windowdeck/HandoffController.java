@@ -33,8 +33,6 @@ final class HandoffController {
   boolean backgrounded();
   void beginHangEntrance();
   void cancelAnimation();
-  void abortSideSort(String reason);
-  void cancelAnimation(boolean preservePose);
   CardLayout.Result cardGeometry();
   int cardRadius(boolean isPrimary);
   void clearHeldPose();
@@ -53,30 +51,23 @@ final class HandoffController {
   void inputRole(WorkbenchSlot s,boolean isPrimary);
   void layoutCaption();
   void layoutCards(boolean animate);
-  void layoutCards(boolean animate,SwitchMotion<WorkbenchSlot> source);
   boolean layoutPosted();
   WorkbenchSlot pendingPickerLaunch();
   boolean poseScreenArrival(WorkbenchSlot fresh,boolean fromEdge,boolean hungMain,boolean originalPlus);
-  boolean poseScreenArrival(WorkbenchSlot fresh,boolean fromEdge,boolean hungMain,boolean originalPlus,long waitMs);
-  void prepareReplacement(int index,WorkbenchSlot old,WorkbenchSlot fresh);
+  void prepareReplacement(int index,WorkbenchSlot old,WorkbenchSlot fresh,boolean mainEntrance);
   int[] presentationSize(WorkbenchSlot s);
   void probeLandscapePresented(WorkbenchSlot s,SurfaceControl leash);
   void publishState(int count);
-  void publishState(int count,int generation,int attempt);
   boolean readOriginalPlus();
-  boolean recovering();
   void refreshStatus();
   void releaseEntrance();
   void releaseSlot(WorkbenchSlot s);
-  void releaseSlot(WorkbenchSlot s,boolean toFront);
-  void releaseSlot(WorkbenchSlot s,boolean toFront,boolean retainPlate);
-  ReplacementController<WorkbenchSlot> replacements();
   void requestCoverPose(WorkbenchSlot slot);
   Resources resources();
   boolean rotatePresentation(WorkbenchSlot s);
+  void scheduleLayout();
   void scheduleLayoutEvidence(String reason);
   boolean screenArrival();
-  Rect screenRect(View view);
   void setAddAnimation(ValueAnimator value);
   void setDeferPortrait(boolean value);
   void setRequestedOrientation(int orientation);
@@ -94,7 +85,8 @@ final class HandoffController {
   int taskId();
   void unlockEntranceInput();
   void updateNaturalBounds();
-  WorkbenchSlot validateSourceTask(int id,int user) throws Exception;
+  WorkbenchSlot validateSourceTask(int id,int user,int sourceRotation,boolean portraitBridge) throws Exception;
+  boolean syncExistingSourceDirection(WorkbenchSlot slot,ActivityManager.RunningTaskInfo source,int sourceRotation,boolean portraitBridge);
   void queueExistingSwitch(WorkbenchSlot selected,long selectionSession);
   boolean writeLeashFit(WorkbenchSlot s,SurfaceControl.Transaction t);
  }
@@ -102,9 +94,10 @@ final class HandoffController {
  final WorkbenchSession session;
  final Handler handler;
  final CanvasBinding rom;
+ final InteractionArbiter arbiter;
  final Host host;
- HandoffController(Host host,WorkbenchSession session,Handler handler,CanvasBinding rom){
-  this.host=host;this.session=session;this.handler=handler;this.rom=rom;
+ HandoffController(Host host,WorkbenchSession session,Handler handler,CanvasBinding rom,InteractionArbiter arbiter){
+  this.host=host;this.session=session;this.handler=handler;this.rom=rom;this.arbiter=arbiter;
  }
 
  private static final String TAG="WindowDeck";
@@ -160,7 +153,7 @@ final class HandoffController {
  int restoreExistingTask(Intent request){
   int id=request.getIntExtra("windowdeck_add_task_id",-1),user=request.getIntExtra("windowdeck_add_user_id",-1);
   if(id<0||user<0||request.getIntExtra("windowdeck_container_task_id",-1)!=host.taskId()
-    ||host.closing()||host.recovering()||!host.initialized()||host.pendingPickerLaunch()!=null)
+    ||host.closing()||arbiter.isActive(InteractionArbiter.Kind.RECOVERY)||!host.initialized()||host.pendingPickerLaunch()!=null)
    return rejectExistingTask(id,"host_unavailable_or_identity");
   try{
    ActivityManager.RunningTaskInfo source=null;
@@ -182,13 +175,17 @@ final class HandoffController {
     if(held==null||held.baseActivity==null||!pkg.equals(held.baseActivity.getPackageName()))
      return rejectExistingTask(id,"member_task_stale");
     if(held.getClass().getField("userId").getInt(held)!=user)continue;
+    int sourceRotation=request.getIntExtra("windowdeck_source_rotation",-1);
+    boolean portraitBridge=request.getLongExtra(HandoffProtocol.PORTRAIT_LIMIT,0)>0&&!SwipePanelPolicy.landscapeStack(sourceRotation);
+    boolean directionChanged=host.syncExistingSourceDirection(slot,source,sourceRotation,portraitBridge);
     // onResume restores the original task with the existing embedding options.
     // Reuse that Slot, but retain the source cover until the entire group is ready.
     if(request.hasExtra("windowdeck_handoff_ready")){
      configureExistingHandoff(request);
      adoptPendingEntrance(slot,true);restoringHandoff=true;watchHandoffDeadline(slot);
     }
-    host.abortSideSort("existing_restore");
+    arbiter.abort(InteractionArbiter.Kind.SIDE_SORT,"existing_restore");
+    if(directionChanged)host.scheduleLayout();
     if(slot.taskId==id||!slot.embedded)slot.pendingTask=slot.taskId;
     existingSwipeSlot=slot;existingSwipeTask=slot.taskId;
     if(!host.stopped()&&!host.backgrounded())resumeExistingSwipe();
@@ -206,9 +203,11 @@ final class HandoffController {
   int expectedContainer=request.getIntExtra("windowdeck_container_task_id",-1);
   if((entrance.pending()!=null&&entrance.pending().taskId>=0)||host.addAnimation()!=null){Log.i(TAG,"add_entrance_preempted slot="+(entrance.pending()==null?-1:entrance.pending().id));if(host.addAnimation()!=null){ValueAnimator old=host.addAnimation();host.setAddAnimation(null);old.cancel();}host.releaseEntrance();}
   boolean replace=request.getBooleanExtra("windowdeck_hang_replace",false);
-  if(id<0||user<0||expectedContainer!=host.taskId()||host.closing()||host.recovering()||!host.initialized()||host.pendingPickerLaunch()!=null||entrance.pending()!=null||host.addAnimation()!=null||(!replace&&session.slots.size()>=Caps.MAX_TASKS)){Log.w(TAG,"add_task_rejected id="+id+" user="+user+" container="+expectedContainer+" closing="+host.closing()+" recovering="+host.recovering()+" initialized="+host.initialized()+" entrance="+(entrance.pending()!=null)+" anim="+(host.addAnimation()!=null)+" count="+session.slots.size()+" replace="+replace);return false;}
+  if(id<0||user<0||expectedContainer!=host.taskId()||host.closing()||arbiter.isActive(InteractionArbiter.Kind.RECOVERY)||!host.initialized()||host.pendingPickerLaunch()!=null||entrance.pending()!=null||host.addAnimation()!=null||(!replace&&session.slots.size()>=Caps.MAX_TASKS)){Log.w(TAG,"add_task_rejected id="+id+" user="+user+" container="+expectedContainer+" closing="+host.closing()+" recovering="+arbiter.isActive(InteractionArbiter.Kind.RECOVERY)+" initialized="+host.initialized()+" entrance="+(entrance.pending()!=null)+" anim="+(host.addAnimation()!=null)+" count="+session.slots.size()+" replace="+replace);return false;}
   try{
-   WorkbenchSlot fresh=host.validateSourceTask(id,user);
+   int sourceRotation=request.getIntExtra("windowdeck_source_rotation",-1);
+   boolean portraitBridge=request.getLongExtra(HandoffProtocol.PORTRAIT_LIMIT,0)>0&&!SwipePanelPolicy.landscapeStack(sourceRotation);
+   WorkbenchSlot fresh=host.validateSourceTask(id,user,sourceRotation,portraitBridge);
    fresh.pickerSelectionSession=pickerSelectionSession;
    boolean originalPlus=attachTaskEntrance(fresh,replace,request.getBooleanExtra("windowdeck_hang_place",false),request);
    Log.i(TAG,"add_existing_requested slot="+fresh.id+" task="+id+" user="+user+" container="+host.taskId()+" replace="+replace+" original_plus="+originalPlus);
@@ -219,14 +218,14 @@ final class HandoffController {
    cancelRail();
    restoringHandoff=false;
    if(!hang&&!replace)configureExistingHandoff(request);
-   host.abortSideSort("task_entrance");
+   arbiter.abort(InteractionArbiter.Kind.SIDE_SORT,"task_entrance");
    if(replace){
     WorkbenchSlot old=session.slots.get(session.primary);if(old.pinned)throw new IllegalArgumentException("请先取消固定");
-    host.prepareReplacement(session.slots.indexOf(old),old,fresh);
-    if(host.replacements().current()!=null&&host.replacements().current().fresh==fresh)host.replacements().current().mainEntrance=true;
+    host.prepareReplacement(session.slots.indexOf(old),old,fresh,true);
     return false;
    }
    host.cancelAnimation();
+   WorkbenchSlot previousMain=session.slots.isEmpty()?null:session.slots.get(session.primary);
    WorkbenchSlot replaced=null;
    final boolean originalPlus;
    if(replace){
@@ -235,6 +234,7 @@ final class HandoffController {
    }else if(hang&&!session.slots.isEmpty()){
     originalPlus=host.readOriginalPlus();session.primary=HangPlace.place(session.slots,session.primary,fresh,false,true,originalPlus);
    }else{originalPlus=false;session.primary=HangPlace.place(session.slots,session.primary,fresh,false,false,false);}
+   session.onAdd(previousMain,fresh,!session.slots.isEmpty()&&session.slots.get(session.primary)==fresh);
    adoptPendingEntrance(fresh,!hang&&!replace);
    if(!gestureHandoff){handoffReady=null;portraitHandoffLimit=0;existingReadyBudget=0;existingSourceTask=-1;handoffDeadline=SystemClock.uptimeMillis()+MotionSpec.COVER_TIMEOUT_MS;}
    if(gestureHandoff)watchHandoffDeadline(fresh);
@@ -503,7 +503,7 @@ void beginHandoffPresentation(WorkbenchSlot slot,boolean liveReady){
    host.scheduleLayoutEvidence("handoff");
   }
  };
- Rect target=host.screenRect(slot.card);
+ Rect target=HangPickController.screenRect(slot.card);
  Bundle data=new Bundle();data.putInt(HandoffProtocol.TASK,handoffTask(slot));data.putInt(HandoffProtocol.CONTAINER,host.taskId());
  data.putInt(HandoffProtocol.ROTATION,host.display().getRotation());
  data.putIntArray(HandoffProtocol.TARGET,new int[]{target.left,target.top,target.right,target.bottom});
@@ -662,7 +662,9 @@ void cancelHandoffPresentation(){
    existingSwipeSlot=null;existingSwipeTask=-1;
    if(restoringHandoff){
     restoringHandoff=false;
+    WorkbenchSlot oldMain=session.slots.get(session.primary);
     CardOrder.promote(session.slots,session.primary,session.slots.indexOf(selected));
+    session.onPromote(oldMain,session.slots.get(session.primary));
     selected.windowDrawn=false;host.layoutCards(false);host.publishState(session.slots.size());host.refreshStatus();
     entrance.markFrontReady();notifyExistingHostStart();requestEntranceFrame();maybeAnimateAddedCard();
     Log.i(TAG,"swipe_existing_group_wait task="+task+" source="+handoffTask(selected)+" count="+session.slots.size());return;

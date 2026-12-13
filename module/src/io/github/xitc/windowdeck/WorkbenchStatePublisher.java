@@ -28,12 +28,9 @@ final class WorkbenchStatePublisher {
  interface Host {
   ContentResolver contentResolver();
   Context context();
-  boolean hangReplace();
-  long hangStarted();
-  boolean hanging();
-  boolean readOriginalPlus();
   void sendBroadcast(Intent intent,String receiverPermission,Bundle options);
   int taskId();
+  boolean dockRotated();
  }
 
  final WorkbenchSession session;
@@ -72,9 +69,11 @@ final class WorkbenchStatePublisher {
  }
  Bundle liveState(int count){
   Bundle state=new Bundle();state.putInt("containerTaskId",host.taskId());state.putInt("count",count);state.putLong("instanceToken",stateToken);
+  state.putBoolean("dock",session.layoutMode==PaneLayout.TASKBAR&&!host.dockRotated());
   state.putBinder(VideoWindowCompat.HOST_BINDER,videoCompatHost);
-  state.putBoolean("hanging",host.hanging()&&count>0);state.putBoolean("replacing",host.hanging()&&host.hangReplace());state.putLong("selectionSession",host.hangStarted());state.putInt("userId",android.os.Process.myUid()/100000);
-  state.putBoolean(PickerLaunchPolicy.EMBED_BEFORE_LAUNCH,host.hanging()&&count>0&&PickerLaunchPolicy.embedBeforeLaunch(host.hangReplace(),host.readOriginalPlus()));
+  boolean hanging=session.hangActive&&count>0;
+  state.putBoolean("hanging",hanging);state.putBoolean("replacing",hanging&&session.hangReplacing);state.putLong("selectionSession",session.hangStarted);state.putInt("userId",android.os.Process.myUid()/100000);
+  state.putBoolean(PickerLaunchPolicy.EMBED_BEFORE_LAUNCH,hanging&&session.hangEmbedBeforeLaunch);
   String[] packages=new String[session.slots.size()];int[] tasks=new int[session.slots.size()],users=new int[session.slots.size()];
   long[] pickerSessions=new long[session.slots.size()];String[] pickerComponents=new String[session.slots.size()];
   int owner=android.os.Process.myUid()/100000;

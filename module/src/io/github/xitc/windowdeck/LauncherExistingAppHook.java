@@ -103,9 +103,7 @@ final class LauncherExistingAppHook {
     if(!select){
      selection.putParcelable("selectedIntent",new Intent(intent));
      Bundle origin=LauncherStartDiagnostics.pickerOrigin(intent,selection);
-     if(selection.getBoolean("replacing")&&(origin==null||LauncherPickerOrigin.image(origin)==null)){
-      Log.i("WindowDeck","picker_native_open_missing_origin package="+pkg);return;
-     }
+     if(origin==null)origin=LauncherPickerOrigin.takeClickOrigin(intent,selection);
      if(origin!=null)selection.putBundle(LauncherPickerOrigin.EXTRA,origin);
     }
     Object receiver=p.thisObject;java.lang.reflect.Member method=p.method;Object[] args=p.args.clone();args[4]=new Intent(intent);if(args[6]!=null)args[6]=new Bundle((Bundle)args[6]);
@@ -114,6 +112,7 @@ final class LauncherExistingAppHook {
      context.sendOrderedBroadcast(new Intent(select?SELECT:LAUNCH).setPackage("com.oplus.pscanvas").addFlags(Intent.FLAG_RECEIVER_FOREGROUND).putExtras(selection),null,options.toBundle(),new BroadcastReceiver(){
       public void onReceive(Context c,Intent request){
        if(getResultCode()==1){diagnosticRoute(select?"existing_card":"picker_embed",task,launchId);Log.i("WindowDeck",(select?"existing_launch_routed task="+selection.getInt("selectedTask"):"picker_launch_routed package="+pkg)+" session="+selection.getLong("selectionSession"));return;}
+       if(replacementRejected(c,selection))return;
        // A stale host/session must not swallow an ordinary app launch. The
        // original method bypasses this hook, so fallback happens exactly once.
        try{XposedBridge.invokeOriginalMethod(method,receiver,args);diagnosticRoute("native_fallback",task,launchId);Log.i("WindowDeck","existing_launch_fallback result="+getResultCode());}
@@ -121,16 +120,20 @@ final class LauncherExistingAppHook {
       }
      },new Handler(Looper.getMainLooper()),0,null,null);
      p.setResult(null);
-    }catch(Throwable e){diagnosticRoute("dispatch_failed_passthrough",task,launchId);Log.w("WindowDeck","existing_launch_dispatch_failed",e);}
+    }catch(Throwable e){if(replacementRejected(context,selection))p.setResult(null);diagnosticRoute("dispatch_failed",task,launchId);Log.w("WindowDeck","existing_launch_dispatch_failed",e);}
    }
   });
   Log.i("WindowDeck","existing_launch_hook_ready");
   installCloneStart();
  }
- /** Cloned apps keep the owner's ComponentName, so the only place their user survives is
-  * LauncherApps.startMainActivity: the launcher calls it with an explicit UserHandle and it
-  * never reaches Instrumentation. Hook that path too, but only for other-user starts, so an
-  * ordinary launch keeps behaving exactly as before. */
+ private static boolean replacementRejected(Context context,Bundle selection){
+  if(!selection.getBoolean("replacing"))return false;
+  new Handler(Looper.getMainLooper()).post(()->android.widget.Toast.makeText(context,
+    "无法替换到工作台，请重新选择应用",android.widget.Toast.LENGTH_SHORT).show());
+  Log.w("WindowDeck","picker_embed_rejected package="+selection.getString("selectedPackage"));
+  return true;
+ }
+ /** LauncherApps supplies the selected Android profile, including cloned apps. */
  private static void installCloneStart(){
   try{
    XposedHelpers.findAndHookMethod(android.content.pm.LauncherApps.class,"startMainActivity",
@@ -149,16 +152,22 @@ final class LauncherExistingAppHook {
      }
      int task=LiveWorkbenchState.diagnosticTask(pkg,user);
      HandoffDiagnostics.timeline(HandoffDiagnostics.Event.APP_START,"launcher_apps",task);
-     if(user<=0||user==self){diagnosticRoute("native_passthrough",task);return;}
-     Bundle selection=LiveWorkbenchState.launch(pkg,user);
+     Bundle existing=LiveWorkbenchState.existing(pkg,user);
+     boolean select=existing!=null;
+     Bundle selection=select?existing:LiveWorkbenchState.launch(pkg,user);
+     if(user==self&&(selection==null||!selection.getBoolean("replacing")))return;
      if(selection==null){diagnosticRoute("native_passthrough",task);Log.i("WindowDeck","launcher_apps_skip package="+pkg+" reason=no_session");return;}
-     selection.putParcelable("selectedIntent",new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setComponent(component));
+     Intent launch=new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setComponent(component);
+     selection.putParcelable("selectedIntent",launch);selection.putInt("userId",user);
+     Bundle origin=LauncherPickerOrigin.takeClickOrigin(launch,selection);
+     if(origin!=null)selection.putBundle(LauncherPickerOrigin.EXTRA,origin);
      BroadcastOptions options=BroadcastOptions.makeBasic();options.setShareIdentityEnabled(true);
      Object receiver=p.thisObject;java.lang.reflect.Member method=p.method;Object[] args=p.args.clone();
      try{
-      context.sendOrderedBroadcast(new Intent(LAUNCH).setPackage("com.oplus.pscanvas").addFlags(Intent.FLAG_RECEIVER_FOREGROUND).putExtras(selection),null,options.toBundle(),new BroadcastReceiver(){
+      context.sendOrderedBroadcast(new Intent(select?SELECT:LAUNCH).setPackage("com.oplus.pscanvas").addFlags(Intent.FLAG_RECEIVER_FOREGROUND).putExtras(selection),null,options.toBundle(),new BroadcastReceiver(){
        public void onReceive(Context c,Intent request){
         if(getResultCode()==1){diagnosticRoute("clone_embed",task);Log.i("WindowDeck","clone_launch_routed package="+pkg+" user="+user+" session="+selection.getLong("selectionSession"));return;}
+        if(replacementRejected(c,selection))return;
         Log.i("WindowDeck","clone_launch_rejected package="+pkg+" user="+user);
         try{XposedBridge.invokeOriginalMethod(method,receiver,args);diagnosticRoute("native_fallback",task);Log.i("WindowDeck","clone_launch_fallback package="+pkg+" user="+user);}
         catch(Throwable e){diagnosticRoute("native_fallback_failed",task);Log.e("WindowDeck","clone_launch_fallback_failed",e);}
@@ -166,7 +175,7 @@ final class LauncherExistingAppHook {
       },new Handler(Looper.getMainLooper()),0,null,null);
       // The host owns the start now; leaving the ROM call in place would also open it fullscreen.
       p.setResult(null);
-     }catch(Throwable e){diagnosticRoute("dispatch_failed_passthrough",task);Log.w("WindowDeck","clone_launch_dispatch_failed",e);}
+     }catch(Throwable e){if(replacementRejected(context,selection))p.setResult(null);diagnosticRoute("dispatch_failed",task);Log.w("WindowDeck","clone_launch_dispatch_failed",e);}
     }
    });
    Log.i("WindowDeck","clone_launch_hook_ready");

@@ -10,7 +10,6 @@ import java.io.FileOutputStream;
 
 /** A normalized private copy; only the state provider exposes it to the two hosts. */
 final class WorkbenchWallpaper {
- static final int REQUEST=4207;
  static final String PATH="wallpaper";
  static Uri uri(){return Uri.parse(BuildIdentity.STATE_URI+"/"+PATH);}
  static AtomicFile file(Context c){return new AtomicFile(new File(c.getFilesDir(),"workbench-wallpaper.png"));}

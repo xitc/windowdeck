@@ -36,7 +36,7 @@ final class WorkbenchBackdrop {
  private BroadcastReceiver receiver;
  private WallpaperManager wallpaperManager;
  private WallpaperManager.OnColorsChangedListener colorsListener;
- private Bitmap owned,nativeBitmap,nativeSource;
+ private Bitmap owned,sharpOwned,nativeBitmap,nativeSource;
  private android.view.SurfaceControl underlay;
  private final BackdropRequests requests=new BackdropRequests();
  private int visualGeneration,appliedRotation=-1,appliedW,appliedH;
@@ -56,10 +56,11 @@ final class WorkbenchBackdrop {
 
  /** The wallpaper bitmap currently on screen, or null while the underlay is still loading. */
  Bitmap currentBitmap(){return owned;}
+ Bitmap currentSharpBitmap(){return sharpOwned;}
  int visualGeneration(){return visualGeneration;}
 
  static final String ENTRANCE="windowdeck_launcher175_wallpaper_entrance";
- private android.widget.ImageView entranceLayer;
+ private android.widget.ImageView entranceLayer,exitLayer;
  private android.animation.ValueAnimator entranceAnimator;
  private boolean awaitingWallpaper,temporaryWallpaperFlag;
 
@@ -101,12 +102,12 @@ final class WorkbenchBackdrop {
   });
  }
  void detach(){
-  clearEntranceLayer();finishWallpaperWait();
+  clearEntranceLayer();clearExitLayer();finishWallpaperWait();
   attached=false;portraitHeld=false;portraitRefresh=false;requests.invalidate();ready=false;placeholder=false;onReady=null;main.removeCallbacksAndMessages(null);unregister();
   if(thread!=null){thread.quitSafely();thread=null;bg=null;}
   if(underlay!=null){try(android.view.SurfaceControl.Transaction t=new android.view.SurfaceControl.Transaction()){t.reparent(underlay,null).apply();}underlay.release();underlay=null;}
   recycle(nativeBitmap);nativeBitmap=null;nativeSource=null;
-  owned=null;activity=null;
+  owned=null;sharpOwned=null;activity=null;
  }
  private void register(){
   if(activity==null||receiver!=null)return;
@@ -151,10 +152,12 @@ final class WorkbenchBackdrop {
    Bitmap custom=WorkbenchWallpaper.read(host);
    Bitmap src=custom!=null?custom:fetchDrawable(host);
    if(!usable(src))return Prepared.fallback("empty");
-   Bitmap prepared;
-   try{prepared=prepare(src,rotation,displayW,displayH);}finally{recycle(custom);}
-   if(!usable(prepared))return Prepared.fallback("prepare");
-   return new Prepared(prepared,"wallpaper",custom==null&&lightWallpaper(host));
+   Bitmap sharp;
+   try{sharp=prepareSharp(src,rotation,displayW,displayH);}finally{recycle(custom);}
+   if(!usable(sharp))return Prepared.fallback("prepare");
+   Bitmap prepared=applyDim(sharp);
+   if(!usable(prepared)){recycle(sharp);return Prepared.fallback("prepare_dim");}
+   return new Prepared(prepared,sharp,"wallpaper",custom==null&&lightWallpaper(host));
   }catch(Throwable e){
    Log.w(TAG,"backdrop_load_failed",e);
    return Prepared.fallback(e.getClass().getSimpleName());
@@ -163,6 +166,7 @@ final class WorkbenchBackdrop {
  private void apply(int gen,Activity host,Prepared prepared,int rotation,int displayW,int displayH){
   if(!attached||host!=activity||host.isFinishing()||host.isDestroyed()||!requests.complete(gen)){
    recycle(prepared==null?null:prepared.bitmap);
+   recycle(prepared==null?null:prepared.sharpBitmap);
    return;
   }
   Window window=host.getWindow();
@@ -172,10 +176,12 @@ final class WorkbenchBackdrop {
    window.setBackgroundDrawable(new ColorDrawable(Ui.CHROME));
    Ui.overlaySystemBars(host,false);
    Bitmap previous=owned;owned=null;
+   Bitmap previousSharp=sharpOwned;sharpOwned=null;
    appliedRotation=rotation;appliedW=displayW;appliedH=displayH;
    Log.w(TAG,"backdrop_fallback reason="+(prepared==null?"null":prepared.source));
    signalReady();
    if(previous!=null)main.postDelayed(()->{if(previous!=owned)recycle(previous);},1000);
+   if(previousSharp!=null)main.postDelayed(()->{if(previousSharp!=sharpOwned)recycle(previousSharp);},1000);
    return;
   }
   BitmapDrawable drawable=new BitmapDrawable(host.getResources(),prepared.bitmap);
@@ -183,12 +189,14 @@ final class WorkbenchBackdrop {
   window.setBackgroundDrawable(drawable);
   Ui.overlaySystemBars(host,prepared.light);
   Bitmap previous=owned;owned=prepared.bitmap;
+  Bitmap previousSharp=sharpOwned;sharpOwned=prepared.sharpBitmap;
   if(awaitingWallpaper){enter();finishWallpaperWait();}
   ready=false;
   if(!applyUnderlay(host,owned,displayW,displayH))restoreSurface();
   appliedRotation=rotation;appliedW=displayW;appliedH=displayH;
-  Log.i(TAG,"backdrop_applied source="+prepared.source+" size="+prepared.bitmap.getWidth()+"x"+prepared.bitmap.getHeight()+" lightBars="+prepared.light);
+  Log.i(TAG,"backdrop_applied source="+prepared.source+" size="+prepared.bitmap.getWidth()+"x"+prepared.bitmap.getHeight()+" sharp="+(sharpOwned!=null)+" lightBars="+prepared.light);
   if(previous!=null&&previous!=owned)main.postDelayed(()->{if(previous!=owned)recycle(previous);},1000);
+  if(previousSharp!=null&&previousSharp!=sharpOwned)main.postDelayed(()->{if(previousSharp!=sharpOwned)recycle(previousSharp);},1000);
  }
  private void finishWallpaperWait(){
   if(!awaitingWallpaper)return;
@@ -239,6 +247,53 @@ final class WorkbenchBackdrop {
    if(parent!=null)parent.removeView(entranceLayer);
    entranceLayer.setImageDrawable(null);
    entranceLayer=null;
+  }
+ }
+
+ boolean beginExitTransition(){
+  if(!attached||activity==null)return false;
+  clearEntranceLayer();clearExitLayer();finishWallpaperWait();
+  if(!usable(owned)||!usable(sharpOwned))return false;
+  android.view.ViewGroup content=activity.findViewById(android.R.id.content);
+  if(content==null)return false;
+  Window window=activity.getWindow();
+  BitmapDrawable sharpDrawable=new BitmapDrawable(activity.getResources(),sharpOwned);
+  sharpDrawable.setGravity(Gravity.FILL);
+  window.setBackgroundDrawable(sharpDrawable);
+  if(underlay!=null&&underlay.isValid()){
+   try(android.view.SurfaceControl.Transaction t=new android.view.SurfaceControl.Transaction()){
+    t.setVisibility(underlay,false).apply();
+   }catch(Throwable ignored){}
+  }
+  android.widget.ImageView layer=new android.widget.ImageView(activity);
+  layer.setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+  layer.setScaleType(android.widget.ImageView.ScaleType.FIT_XY);
+  layer.setImageBitmap(owned);
+  float startBlur=CloseMotion.exitBackdropBlur(0f);
+  layer.setRenderEffect(android.graphics.RenderEffect.createBlurEffect(
+    startBlur,startBlur,android.graphics.Shader.TileMode.CLAMP));
+  layer.setAlpha(1f);
+  exitLayer=layer;
+  content.addView(layer,0,new android.widget.FrameLayout.LayoutParams(-1,-1));
+  return true;
+ }
+
+ void stepExitTransition(float eased){
+  if(exitLayer==null)return;
+  float blur=CloseMotion.exitBackdropBlur(eased);
+  exitLayer.setRenderEffect(blur>=.5f
+    ?android.graphics.RenderEffect.createBlurEffect(blur,blur,android.graphics.Shader.TileMode.CLAMP)
+    :null);
+  exitLayer.setAlpha(CloseMotion.removeAlpha(eased));
+ }
+
+ void clearExitLayer(){
+  if(exitLayer!=null){
+   android.view.ViewGroup parent=(android.view.ViewGroup)exitLayer.getParent();
+   if(parent!=null)parent.removeView(exitLayer);
+   exitLayer.setRenderEffect(null);
+   exitLayer.setImageDrawable(null);
+   exitLayer=null;
   }
  }
  private boolean applyUnderlay(Activity host,Bitmap bitmap,int width,int height){
@@ -296,7 +351,7 @@ final class WorkbenchBackdrop {
    if(!usable(bitmap))return;
    int token=requests.begin(0,size[0],size[1],true);
    portraitHeld=true;
-   apply(token,activity,new Prepared(bitmap,"launcher_entrance",lightWallpaper(activity)),0,size[0],size[1]);
+   apply(token,activity,new Prepared(bitmap,null,"launcher_entrance",lightWallpaper(activity)),0,size[0],size[1]);
   }catch(RuntimeException e){Log.w(TAG,"backdrop_launcher_entrance_failed",e);}
  }
  void releasePortrait(){
@@ -305,6 +360,12 @@ final class WorkbenchBackdrop {
   if(portraitRefresh){portraitRefresh=false;scheduleRefresh("portrait_release");}
  }
  private static Bitmap prepare(Bitmap src,int rotation,int displayW,int displayH){
+  Bitmap sharp=prepareSharp(src,rotation,displayW,displayH);
+  if(sharp==null)return null;
+  new Canvas(sharp).drawColor(BackdropPolicy.DIM);
+  return sharp;
+ }
+ private static Bitmap prepareSharp(Bitmap src,int rotation,int displayW,int displayH){
   Bitmap working=copySoftware(src);
   if(working==null)return null;
   if(BackdropPolicy.needsBitmapRotation(false,rotation,working.getWidth(),working.getHeight(),displayW,displayH)){
@@ -315,9 +376,14 @@ final class WorkbenchBackdrop {
   Bitmap fitted=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888);
   int[] crop=BackdropPolicy.centerCrop(working.getWidth(),working.getHeight(),displayW,displayH);
   new Canvas(fitted).drawBitmap(working,new Rect(crop[0],crop[1],crop[2],crop[3]),new Rect(0,0,width,height),new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG));
-  recycleOwned(working);working=fitted;
-  new Canvas(working).drawColor(BackdropPolicy.DIM);
-  return working;
+  recycleOwned(working);
+  return fitted;
+ }
+ private static Bitmap applyDim(Bitmap sharp){
+  Bitmap dimmed=copySoftware(sharp);
+  if(dimmed==null)return null;
+  new Canvas(dimmed).drawColor(BackdropPolicy.DIM);
+  return dimmed;
  }
  private static Bitmap copySoftware(Bitmap src){
   if(!usable(src))return null;
@@ -351,8 +417,10 @@ final class WorkbenchBackdrop {
  private static void recycle(Bitmap bitmap){recycleOwned(bitmap);}
  private static void recycleOwned(Bitmap bitmap){if(bitmap!=null&&!bitmap.isRecycled())bitmap.recycle();}
  private static final class Prepared {
-  final Bitmap bitmap; final String source; final boolean light;
-  Prepared(Bitmap bitmap,String source,boolean light){this.bitmap=bitmap;this.source=source;this.light=light;}
-  static Prepared fallback(String reason){return new Prepared(null,reason,false);}
+  final Bitmap bitmap,sharpBitmap; final String source; final boolean light;
+  Prepared(Bitmap bitmap,Bitmap sharpBitmap,String source,boolean light){
+   this.bitmap=bitmap;this.sharpBitmap=sharpBitmap;this.source=source;this.light=light;
+  }
+  static Prepared fallback(String reason){return new Prepared(null,null,reason,false);}
  }
 }

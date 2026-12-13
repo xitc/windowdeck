@@ -6,7 +6,9 @@ final class TaskOrientation {
  private String activity, landscapeSource;
  private RotationIdentity identity=RotationIdentity.choose(null,null,null,null,null);
  private int left, top, right, bottom;
- private boolean runtime, settingsKnown, locked, immersiveLandscape;
+ private boolean runtime, settingsKnown, locked, immersiveLandscape, ingressLandscape;
+ private String ingressActivity;
+ private int ingressRotation=-1;
  private int proposedRotation=-1,userRotation=-1;
 
  void bind(int taskId,String component,int manifestAxis){
@@ -16,12 +18,16 @@ final class TaskOrientation {
  }
  void bind(int taskId,RotationIdentity next,int manifestAxis){
   if(next==null)return;
-  boolean keepRect=task==taskId&&next.rotationClass==null&&runtime;
-  boolean sameClass=task==taskId&&same(activity,next.rotationClass);
+  boolean sameTask=task==taskId;
+  boolean keepIngress=sameTask&&ingressLandscape&&(next.rotationClass==null||ingressActivity==null||same(ingressActivity,next.rotationClass));
+  if(keepIngress&&ingressActivity==null&&next.rotationClass!=null)ingressActivity=next.rotationClass;
+  boolean keepRect=sameTask&&next.rotationClass==null&&runtime;
+  boolean sameClass=sameTask&&same(activity,next.rotationClass);
   identity=next;activity=next.rotationClass;
   if(sameClass)return;
   task=taskId;landscapeSource=LandscapeActivities.dynamicSource(next.rotationClass);fallbackAxis=manifestAxis;axis=manifestAxis;
   immersiveLandscape=false;requested=-2;
+  if(!keepIngress){ingressLandscape=false;ingressActivity=null;}
   if(!keepRect){runtime=false;rotation=previousRotation=-1;left=top=right=bottom=0;}
   else axis=right-left>bottom-top?2:1;
  }
@@ -45,11 +51,36 @@ final class TaskOrientation {
   left=l;top=t;right=r;bottom=b;axis=w>h?2:1;runtime=true;
   return true;
  }
+ boolean seedIngressLandscape(int taskId,int sourceRotation,int taskRotation){
+  if(taskId<0||taskId!=task)return false;
+  int direction=sourceRotation==1||sourceRotation==3?sourceRotation:taskRotation;
+  boolean changed=!ingressLandscape||ingressRotation!=direction||OrientationPolicy.axis(requested)==1;
+  if(OrientationPolicy.axis(requested)==1)requested=-2;
+  ingressLandscape=true;ingressActivity=activity;ingressRotation=direction;
+  return changed;
+ }
+ boolean clearFullscreenLandscape(int taskId){
+  if(taskId<0||taskId!=task)return false;
+  boolean changed=ingressLandscape||OrientationPolicy.axis(requested)==2;
+  ingressLandscape=false;ingressActivity=null;
+  if(OrientationPolicy.axis(requested)==2)requested=-2;
+  return changed;
+ }
+ boolean hasIngressLandscape(){return ingressLandscape;}
  boolean request(int taskId,int orientation){
-  if(taskId<0||taskId!=task||requested==orientation)return false;
+  if(taskId<0||taskId!=task)return false;
+  boolean cleared=ingressLandscape;
+  ingressLandscape=false;ingressActivity=null;
+  if(requested==orientation)return cleared;
   requested=orientation;return true;
  }
  void immersive(boolean landscape){immersiveLandscape=landscape&&"youtube_dynamic_compat".equals(landscapeSource);}
+ int handoffOrientation(){
+  if(!ingressLandscape||hasFixedRequest())return requested;
+  if(ingressRotation==1)return 0;
+  if(ingressRotation==3)return 8;
+  return requested;
+ }
  int requested(){return requested;}
  boolean hasFixedRequest(){return OrientationPolicy.axis(requested)!=0;}
  void environment(int proposed,boolean known,boolean isLocked,int user){
@@ -58,10 +89,10 @@ final class TaskOrientation {
  int effectiveRotation(){return settingsKnown?(locked?userRotation:proposedRotation):-1;}
  private boolean hasDynamicDirection(){return hasLandscapeActivity()&&effectiveRotation()>=0;}
  private static int validRotation(int value){return value>=0&&value<=3?value:-1;}
- int axis(){int requestAxis=OrientationPolicy.axis(requested);int effective=effectiveRotation();return requestAxis!=0?requestAxis:immersiveLandscape?2:hasDynamicDirection()?(effective==1||effective==3?2:1):runtime?axis:fallbackAxis;}
+ int axis(){int requestAxis=OrientationPolicy.axis(requested);int effective=effectiveRotation();return requestAxis!=0?requestAxis:ingressLandscape?2:immersiveLandscape?2:hasDynamicDirection()?(effective==1||effective==3?2:1):runtime?axis:fallbackAxis;}
  boolean hasLandscapeActivity(){return landscapeSource!=null;}
  String eligibility(){return landscapeSource==null?"none":landscapeSource;}
- String source(){return hasFixedRequest()?"activity_request":immersiveLandscape?"youtube_immersive_compat":hasDynamicDirection()?(locked?"user_rotation":"proposed_rotation"):runtime?"rom_rect":"manifest";}
+ String source(){return hasFixedRequest()?"activity_request":ingressLandscape?"ingress_landscape":immersiveLandscape?"youtube_immersive_compat":hasDynamicDirection()?(locked?"user_rotation":"proposed_rotation"):runtime?"rom_rect":"manifest";}
  String rotationClass(){return identity.rotationClass;}
  String topActivity(){return identity.topActivity;}
  String origActivity(){return identity.origActivity;}

@@ -30,10 +30,7 @@ final class FullscreenController {
   void apply(WorkbenchSlot s,int[] r);
   void cancelAnimation();
   void cancelAnimation(boolean preservePose);
-  void cancelDrag();
-  void cancelSwitchPreparation(String reason);
   void clearRecoveryCovers();
-  void closeEntranceCover(String why);
   boolean closing();
   Handler contentWorker();
   Context context();
@@ -50,6 +47,7 @@ final class FullscreenController {
   void releaseSlot(WorkbenchSlot s,boolean toFront);
   void releaseSlot(WorkbenchSlot s,boolean toFront,boolean retainPlate);
   void releaseWindows();
+  void restoreFullscreenBounds(WorkbenchSlot s);
   void setClosing(boolean value);
   CanvasStage stage();
   void startActivity(Intent intent);
@@ -59,7 +57,6 @@ final class FullscreenController {
   boolean stopped();
   void submitMotionFit(SurfaceControl.Transaction fit);
   int taskId();
-  TaskIdentityController.RotationRun taskRotationRun();
   WindowManager windowManager();
   boolean writeLeashFit(WorkbenchSlot s,SurfaceControl.Transaction t);
  }
@@ -67,9 +64,10 @@ final class FullscreenController {
  final WorkbenchSession session;
  final Handler handler;
  final CanvasBinding rom;
+ final InteractionArbiter arbiter;
  final Host host;
- FullscreenController(Host host,WorkbenchSession session,Handler handler,CanvasBinding rom){
-  this.host=host;this.session=session;this.handler=handler;this.rom=rom;
+ FullscreenController(Host host,WorkbenchSession session,Handler handler,CanvasBinding rom,InteractionArbiter arbiter){
+  this.host=host;this.session=session;this.handler=handler;this.rom=rom;this.arbiter=arbiter;
  }
 
  private static final String TAG="WindowDeck";
@@ -86,13 +84,6 @@ final class FullscreenController {
  }
 
 
- boolean writeFullscreenSideHidden(WorkbenchSlot s,SurfaceControl.Transaction t){
-  if(s.released||!s.embedded||!(s.surface instanceof SurfaceView))return false;
-  SurfaceControl plate=((SurfaceView)s.surface).getSurfaceControl();
-  if(plate==null||!plate.isValid())return false;
-  // Hide our plate, not the task leash: a detached task must retain its own alpha.
-  t.setAlpha(plate,0f);return true;
- }
  void hideFullscreenSides(WorkbenchSlot main){
   for(WorkbenchSlot s:session.slots)if(s!=main&&!s.released){
    s.fullscreenHidden=true;
@@ -100,7 +91,7 @@ final class FullscreenController {
    if(s.card!=null){s.card.setAlpha(0f);s.card.preview=true;s.card.gesturesEnabled=false;}
   }
   try(SurfaceControl.Transaction hide=new SurfaceControl.Transaction()){
-   int hidden=0;for(WorkbenchSlot s:session.slots)if(s.fullscreenHidden&&writeFullscreenSideHidden(s,hide))hidden++;
+   int hidden=0;for(WorkbenchSlot s:session.slots)if(s.fullscreenHidden&&TaskSurfaceRenderer.writeFullscreenSideHidden(s,hide))hidden++;
    // This draw also contains the main source pose. Its existing frame-commit
    // barrier starts expansion only after the side plates and chrome disappear.
    try{host.submitMotionFit(hide);}
@@ -111,19 +102,20 @@ final class FullscreenController {
  void exitToFullscreen(){
   if(host.closing()||session.slots.isEmpty())return;
   WorkbenchSlot main=session.slots.get(session.primary);
-  if(host.taskRotationRun()!=null||main.taskId<0){Toast.makeText(host.context(),"请等待应用窗口就绪",Toast.LENGTH_SHORT).show();return;}
+  if(arbiter.isActive(InteractionArbiter.Kind.TASK_ROTATION)||main.taskId<0){Toast.makeText(host.context(),"请等待应用窗口就绪",Toast.LENGTH_SHORT).show();return;}
   host.dismissPrimaryMenu();host.detachCaption();
-  host.cancelSwitchPreparation("fullscreen");host.cancelDrag();host.cancelAnimation(true);
+  arbiter.abort(InteractionArbiter.Kind.SWITCH_PREP,"fullscreen");arbiter.abortDrags("cancel_drag");host.cancelAnimation(true);
   CardMotion.Pose source=host.currentPose(main);FullscreenMotion motion=null;
+  if(source!=null)host.restoreFullscreenBounds(main);
   try{
    int[] origin=new int[2];host.stage().getLocationOnScreen(origin);
    Rect bounds=host.windowManager().getMaximumWindowMetrics().getBounds();int[] buffer=host.presentationSize(main);
    motion=new FullscreenMotion(source,new float[]{bounds.left-origin[0],bounds.top-origin[1],bounds.width(),bounds.height()},buffer[0],buffer[1]);
   }catch(Throwable e){Log.w(TAG,"fullscreen_animation_degraded reason=source_geometry task="+main.taskId,e);}
-  host.stopIme();host.setClosing(true);host.publishState(0);host.clearRecoveryCovers();host.closeEntranceCover("exit_fullscreen");handler.removeCallbacksAndMessages(null);
+  host.stopIme();host.setClosing(true);host.publishState(0);host.clearRecoveryCovers();arbiter.abort(InteractionArbiter.Kind.ENTRANCE_COVER,"exit_fullscreen");handler.removeCallbacksAndMessages(null);
   hideFullscreenSides(main);
   if(motion==null){handoffFullscreen(main,false,"source_unavailable");return;}
-  FullscreenRun run=new FullscreenRun(main,motion);fullscreenRun=run;
+  FullscreenRun run=new FullscreenRun(main,motion);fullscreenRun=run;main.fullscreenOwned=true;
   try{prepareFullscreen(run);}catch(Throwable e){Log.w(TAG,"fullscreen_prepare_failed task="+run.task,e);finishFullscreen(run,"prepare_failed");}
  }
  void prepareFullscreen(FullscreenRun run){
@@ -181,11 +173,12 @@ final class FullscreenController {
   if(host.stopped()||host.finishing()||run.main.released||run.main.taskId!=run.task){abortFullscreen(run,"host_or_task_changed",!host.finishing());return;}
   if(!run.lifecycle.finish())return;clearFullscreenRun(run);
   Log.i(TAG,"fullscreen_animation_result task="+run.task+" result="+(reason.equals("frame_committed")&&run.fitFailures==0?"frame_committed":"degraded")+" reason="+reason+" frames="+run.frames+" max_frame_gap_ms="+run.maxFrameGap+" fit_failures="+run.fitFailures);
+  run.main.fullscreenOwned=false;
   handoffFullscreen(run.main,run.lifecycle.started(),reason);fullscreenRun=null;
  }
  void abortFullscreen(FullscreenRun run,String reason,boolean finishHost){
   if(fullscreenRun!=run||run.lifecycle.closed())return;
-  if(!run.lifecycle.abort())return;clearFullscreenRun(run);fullscreenRun=null;
+  if(!run.lifecycle.abort())return;run.main.fullscreenOwned=false;clearFullscreenRun(run);fullscreenRun=null;
   // An external owner may already have taken this task; never send that owner
   // to the back or overwrite its transform when cancelling our pending exit.
   if(!run.main.embedded)host.releaseSlot(run.main,true,true);
@@ -203,7 +196,7 @@ final class FullscreenController {
   Activity activity=(Activity)host.context();
   android.util.DisplayMetrics metrics=activity.getResources().getDisplayMetrics();
   if(metrics.widthPixels>=metrics.heightPixels)return false;
-  int requested=main.taskOrientation.requested();
+  int requested=main.taskOrientation.handoffOrientation();
   if(requested==-2)try{requested=activity.getPackageManager().getActivityInfo(main.activeComponent==null?main.component:main.activeComponent,0).screenOrientation;}catch(Exception e){return false;}
   if(OrientationPolicy.axis(requested)!=2)return false;
   try{

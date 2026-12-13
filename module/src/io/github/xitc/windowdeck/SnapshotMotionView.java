@@ -16,11 +16,22 @@ final class SnapshotMotionView extends View {
  private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
  private final Path outline=new Path(),sourceOutline=new Path();
  private Drawable wallpaper;
+ private PickerBackdrop.Renderer pickerLayer;
+ private boolean pickerSurfaceOwned;
+ void pickerBackground(PickerBackdrop background){
+  pickerLayer=background==null?null:new PickerBackdrop.Renderer(background);invalidate();
+ }
+ void pickerSurfaceOwned(boolean owned){
+  if(pickerSurfaceOwned==owned)return;
+  pickerSurfaceOwned=owned;
+  if(!owned)invalidate();
+ }
  private Bitmap pickerBackdrop;
  private float pickerBackdropAlpha;
  private Bitmap rail;
  private int[] railGeometry;
  private long railElapsed;
+ private long railDuration=RailEntrance.DURATION_MS;
  private final int width,height;
  private int turns;
  private float progress,backgroundProgress;private boolean moving;
@@ -71,10 +82,11 @@ final class SnapshotMotionView extends View {
   pickerBackdrop=value;pickerBackdropAlpha=alpha;invalidate();
  }
  void rail(Bitmap frame,int[] geometry){rail=frame;railGeometry=geometry.clone();}
+ void railDuration(long durationMs){railDuration=durationMs>0?durationMs:RailEntrance.DURATION_MS;}
  void railTime(long elapsed){railElapsed=elapsed;}
  private void drawRail(Canvas canvas){
   if(rail==null||rail.isRecycled()||railGeometry==null)return;
-  float offset=RailEntrance.offset(railGeometry[3],railElapsed);paint.setAlpha(255);
+  float offset=RailEntrance.offset(railGeometry[3],railElapsed,railDuration);paint.setAlpha(255);
   canvas.drawBitmap(rail,railGeometry[2]==PaneLayout.LEFT_RIGHT?RailEntrance.originX(railGeometry)+offset:0,railGeometry[2]==PaneLayout.TOP_BOTTOM?offset:0,paint);
  }
  void progress(float value,float backgroundValue){progress=value;backgroundProgress=backgroundValue;invalidate();}
@@ -105,7 +117,11 @@ final class SnapshotMotionView extends View {
  float sampleRadius(){return MotionSpec.lerp(fromRadius,toRadius,progress);}
  @Override protected void onDraw(Canvas canvas){
   // Rotate the release buffer into the current logical display before cropping or moving it.
-  // Scaling the old landscape buffer straight into a portrait rectangle stretches the game.
+  if(pickerLayer!=null&&!moving&&turns==0&&canvas.isHardwareAccelerated()
+    &&pickerLayer.drawCover(canvas,getDrawingTime())){
+   if(!pickerLayer.finished&&!pickerSurfaceOwned)postInvalidateOnAnimation();return;
+  }
+
   int spaceW=stageLocked?stageW:getWidth(),spaceH=stageLocked?stageH:getHeight();
   if(spaceW<1||spaceH<1)return;
   int stageSave=canvas.save();

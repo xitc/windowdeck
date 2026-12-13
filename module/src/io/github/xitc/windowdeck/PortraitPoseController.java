@@ -37,12 +37,10 @@ final class PortraitPoseController {
   void failHandoff(WorkbenchSlot expected,String reason);
   long handoffDeadline();
   String handoffLayoutKey();
-  String handoffLayoutKey(boolean requireLive);
   android.os.ResultReceiver handoffReady();
   boolean initialized();
   boolean liveRecentsTargetMatches(WorkbenchSlot slot,float[] quad,int[] size,float radius);
   void layoutCards(boolean animate);
-  void layoutCards(boolean animate,SwitchMotion<WorkbenchSlot> source);
   boolean layoutPosted();
   void maybeAnimateAddedCard();
   void motionOutline(WorkbenchSlot s);

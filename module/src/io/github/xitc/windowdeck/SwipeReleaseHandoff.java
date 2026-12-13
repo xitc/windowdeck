@@ -139,9 +139,9 @@ final class SwipeReleaseHandoff {
   final Bitmap taskFrame=s.source.takeFrame(candidate.task);
   final HandoffCover cover;
   try{
-   if(deferPortrait){HandoffCover.recycle(taskFrame);cover=HandoffCover.createSource(sourceActivity,capture.width,capture.height,released);}
+   if(deferPortrait){HandoffCapture.recycle(taskFrame);cover=HandoffCover.createSource(sourceActivity,capture.width,capture.height,released);}
    else if(portraitPixels){
-    HandoffCover.recycle(taskFrame);
+    HandoffCapture.recycle(taskFrame);
     cover=HandoffCover.createPortrait(panel.getContext(),candidate.task,capture.width,capture.height,
       releaseCrop,releaseRect,releaseMatrix,releaseRadius,released,portraitWait);
    }
@@ -414,6 +414,127 @@ final class SwipeReleaseHandoff {
   }catch(Throwable e){Log.w(TAG,"swipe_commit_destination_failed",e);return false;}
  }
 
+ static boolean startExisting175(View panel,SwipeCandidate.Match candidate,RectF releaseRect,float releaseRadius,int rotation,boolean corner,long released,java.util.function.BiConsumer<Runnable,Runnable> finishRecents){
+  if(panel==null||candidate==null||candidate.container<0||releaseRect==null||!Float.isFinite(releaseRadius)||releaseRadius<0)return false;
+  Context context=panel.getContext().getApplicationContext();
+  Handler main=new Handler(Looper.getMainLooper());
+  HandoffDiagnostics trace=HandoffDiagnostics.begin(context,released);
+  trace.geometry(HandoffDiagnostics.Event.SOURCE_GEOMETRY,releaseRect);
+  trace.record(HandoffDiagnostics.Event.PATH,"launcher175_existing_cover");
+  final long hostWait=MotionSpec.COVER_TIMEOUT_MS;
+  final PortraitHandoffDeadline portraitWait=new PortraitHandoffDeadline(candidate.task,released,hostWait);
+  final HandoffCover cover;
+  try{
+   cover=HandoffCover.create(panel.getContext(),false,null,false);
+   cover.diagnostics(trace);
+   cover.awaitRail();
+   if(corner)cover.cornerEntrance();
+   cover.portraitDeadline(portraitWait);
+  }catch(Throwable e){
+   trace.record(HandoffDiagnostics.Event.RESULT,"source_window_unavailable");
+   Log.w(TAG,"launcher_175_existing_cover_unavailable",e);
+   return false;
+  }
+  if(cover.isClosed()){
+   trace.record(HandoffDiagnostics.Event.RESULT,"cover_unavailable");
+   return false;
+  }
+  final java.util.concurrent.atomic.AtomicBoolean finished=new java.util.concurrent.atomic.AtomicBoolean();
+  final HandoffPreparation<Bundle> preparation=new HandoffPreparation<>(SwipeReleaseHandoff::sameHandoffGeometry);
+  final android.os.ResultReceiver[] completion={null};
+  final int[] outcome={HandoffProtocol.FAILED};
+  final String[] failure={"handoff_failed"};
+  final Runnable finish=()->{
+   if(!finished.compareAndSet(false,true))return;
+   portraitWait.cancel();
+   android.os.ResultReceiver ack=completion[0];completion[0]=null;
+   cover.close("handoff_finished");
+   if(ack!=null)ack.send(outcome[0],Bundle.EMPTY);
+   trace.record(HandoffDiagnostics.Event.RESULT,outcome[0]==HandoffProtocol.READY?"completed":failure[0]);
+   Log.i(TAG,"swipe_handoff_result result="+outcome[0]+" task="+candidate.task);
+   Log.i(TAG,"swipe_handoff_finish ms="+(SystemClock.uptimeMillis()-released));
+  };
+  cover.onClosed(why->{
+   if(!"handoff_finished".equals(why)){
+    failure[0]=why;Log.w(TAG,"swipe_cover_failed reason="+why);finish.run();
+   }
+  });
+  android.os.ResultReceiver localReady=new android.os.ResultReceiver(main){
+   @Override protected void onReceiveResult(int code,Bundle data){
+    if(code==HandoffProtocol.HOST_STARTED){
+     if(finished.get())return;
+     if(data==null||!portraitWait.hostStarted(data.getInt(HandoffProtocol.TASK,-1),data.getInt(HandoffProtocol.CONTAINER,-1),
+       data.getLong(HandoffProtocol.READY_DEADLINE,0),SystemClock.uptimeMillis())){
+      Log.w(TAG,"swipe_portrait_host_rejected");finish.run();return;
+     }
+     cover.portraitDeadline(portraitWait);
+     Log.i(TAG,"swipe_portrait_host_started task="+candidate.task+" ready_deadline="+portraitWait.deadline()+" limit="+portraitWait.limit());return;
+    }
+    Log.i(TAG,(code==HandoffProtocol.BACKGROUND?"swipe_host_background":code==HandoffProtocol.PREPARED?"swipe_host_prepared":"swipe_host_ready")+" result="+code+" ms="+(SystemClock.uptimeMillis()-released));
+    if(finished.get())return;
+    if(code!=HandoffProtocol.READY&&code!=HandoffProtocol.PREPARED&&code!=HandoffProtocol.BACKGROUND){failure[0]=code==HandoffProtocol.CANCELLED?"host_cancelled":"host_rejected";finish.run();return;}
+    if(data==null||data.getInt(HandoffProtocol.TASK,-1)!=candidate.task||data.getInt(HandoffProtocol.CONTAINER,-1)!=candidate.container
+      ||!portraitWait.matches(data.getInt(HandoffProtocol.TASK,-1),data.getInt(HandoffProtocol.CONTAINER,-1))){Log.w(TAG,"swipe_host_geometry_identity_failed");finish.run();return;}
+    int[] proposed=data.getIntArray(HandoffProtocol.TARGET);
+    if(!cover.prepareRail(data.getParcelable(HandoffProtocol.RAIL,Bitmap.class),data.getIntArray(HandoffProtocol.RAIL_GEOMETRY))){
+     Log.w(TAG,"swipe_rail_geometry_failed");finish.run();return;
+    }
+    RectF proposedRect=proposed!=null&&proposed.length==4?new RectF(proposed[0],proposed[1],proposed[2],proposed[3]):null;
+    HandoffPreparation.Event event=code==HandoffProtocol.READY?HandoffPreparation.Event.READY:
+      code==HandoffProtocol.BACKGROUND?HandoffPreparation.Event.BACKGROUND:HandoffPreparation.Event.PREPARED;
+    Bitmap background=data.getParcelable(HandoffProtocol.BACKDROP,Bitmap.class);
+    boolean hasBackdrop=background!=null&&!background.isRecycled()&&background.getWidth()>0&&background.getHeight()>0;
+    boolean safe=code==HandoffProtocol.READY||cover.ownsTravel()||cover.canPrepare(releaseRect,proposedRect,data.getInt(HandoffProtocol.ROTATION),data.getFloat(HandoffProtocol.RADIUS),hasBackdrop);
+    HandoffPreparation.Action action=preparation.receive(event,new Bundle(data),safe);
+    if(action==HandoffPreparation.Action.REJECT){Log.w(TAG,"swipe_host_geometry_changed");finish.run();return;}
+    if(action==HandoffPreparation.Action.IGNORE)return;
+    if(code==HandoffProtocol.READY){
+     if(!portraitWait.liveReady(candidate.task,data.getInt(HandoffProtocol.CONTAINER,-1),SystemClock.uptimeMillis())){
+      if(completion[0]==null)completion[0]=data.getParcelable(HandoffProtocol.COMPLETE,android.os.ResultReceiver.class);
+      Log.w(TAG,"swipe_portrait_live_timeout");finish.run();return;
+     }
+     cover.portraitDeadline(portraitWait);
+    }
+    if(action==HandoffPreparation.Action.WAIT){
+     Log.i(TAG,"swipe_prepared_wait reason=background_exposed");return;
+    }
+    if(action==HandoffPreparation.Action.BACKGROUND){
+     cover.prepareBackdrop(data.getParcelable(HandoffProtocol.BACKDROP,Bitmap.class));return;
+    }
+    if(code==HandoffProtocol.READY)trace.record(HandoffDiagnostics.Event.HOST_OWNERSHIP,"live_ready");
+    if(action==HandoffPreparation.Action.LIVE){
+     cover.allowReveal(data.getParcelable(HandoffProtocol.BACKDROP,Bitmap.class));return;
+    }
+    if(code==HandoffProtocol.BACKGROUND)Log.i(TAG,"swipe_prepared_resumed reason=background_ready");
+    completion[0]=data.getParcelable(HandoffProtocol.COMPLETE,android.os.ResultReceiver.class);
+    RectF rect=proposedRect;
+    trace.geometry(HandoffDiagnostics.Event.TARGET_GEOMETRY,rect);
+    Log.i(TAG,"swipe_snapshot_motion_requested task="+candidate.task);
+    if(completion[0]==null||!data.containsKey(HandoffProtocol.ROTATION)||!cover.animateTo(releaseRect,releaseRadius,rect,data.getFloat(HandoffProtocol.RADIUS),data.getParcelable(HandoffProtocol.BACKDROP,Bitmap.class),data.getInt(HandoffProtocol.ROTATION),null,released,code==HandoffProtocol.READY,ok->{outcome[0]=ok?HandoffProtocol.READY:HandoffProtocol.FAILED;finish.run();})){
+     failure[0]="snapshot_source_or_target_unavailable";Log.w(TAG,"swipe_snapshot_degraded reason=source_or_target_unavailable");finish.run();
+    }
+   }
+  };
+  final android.os.ResultReceiver ready=HandoffProtocol.transport(localReady);
+  Runnable timeout=new Runnable(){public void run(){
+   if(finished.get())return;
+   long now=SystemClock.uptimeMillis();
+   if(portraitWait.expired(now)){failure[0]="portrait_timeout";Log.w(TAG,"swipe_portrait_timeout phase="+portraitWait.phase());finish.run();return;}
+   main.postDelayed(this,portraitWait.deadline()-now);
+  }};
+  main.postDelayed(timeout,Math.max(0L,portraitWait.deadline()-SystemClock.uptimeMillis()));
+  cover.dispatchWhenDrawn(()->{
+   if(finished.get()||cover.isClosed())return;
+   finishRecents.accept(()->main.post(()->{
+    if(!finished.get())dispatchHandoff(context,candidate,released,ready,finish,false,rotation,portraitWait,trace,true);
+   }),()->main.post(()->{
+    if(!finished.get()){failure[0]="recents_finish_aborted";finish.run();}
+   }));
+  });
+  Log.i(TAG,"swipe_add_requested task="+candidate.task+" container="+candidate.container);
+  return true;
+ }
+
  static void dispatchAfterRecents(Context context,SwipeCandidate.Match candidate,long released,int rotation){
   HandoffDiagnostics trace=HandoffDiagnostics.begin(context,released);
   trace.record(HandoffDiagnostics.Event.PATH,"launcher175_after_recents");
@@ -428,7 +549,7 @@ final class SwipeReleaseHandoff {
    }catch(Throwable e){Log.w(TAG,"swipe_create_direct_failed",e);}
   }else try{
    Intent add=new Intent((BuildIdentity.APPLICATION_ID+".LAUNCHER_ADD_TO_WORKBENCH")).setPackage("com.oplus.pscanvas");
-   add.addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
+   add.addFlags(Intent.FLAG_RECEIVER_FOREGROUND|Intent.FLAG_RECEIVER_REGISTERED_ONLY);
    add.putExtra("windowdeck_add_task_id",candidate.task);
    add.putExtra("windowdeck_add_user_id",candidate.user);
    add.putExtra("windowdeck_container_task_id",candidate.container);
@@ -439,6 +560,7 @@ final class SwipeReleaseHandoff {
    if(portraitWait!=null)add.putExtra(HandoffProtocol.PORTRAIT_LIMIT,portraitWait.limit());
    android.app.BroadcastOptions options=android.app.BroadcastOptions.makeBasic();
    options.setShareIdentityEnabled(true);
+   options.setDeferralPolicy(android.app.BroadcastOptions.DEFERRAL_POLICY_NONE);
    context.sendOrderedBroadcast(add,null,options.toBundle(),new android.content.BroadcastReceiver(){
     @Override public void onReceive(Context ignored,Intent intent){
      // Only lack of a receiver uses root. An explicit rejection (3) is never retried:
@@ -463,13 +585,13 @@ final class SwipeReleaseHandoff {
       catch(Throwable e){Log.w(TAG,"swipe_rejected_front_failed",e);}
       finish.run();
      }
-     else if(result==0){trace.record(HandoffDiagnostics.Event.FALLBACK,"direct_receiver_unavailable");finish.run();dispatchRootHandoff(context,candidate,trace);}
+     else if(result==0){trace.record(HandoffDiagnostics.Event.FALLBACK,"direct_receiver_unavailable");finish.run();dispatchRootHandoff(context,candidate,sourceRotation,trace);}
      else if(result!=1)finish.run();
     }
    },new Handler(Looper.getMainLooper()),0,null,null);
    return;
   }catch(Throwable e){Log.w(TAG,"swipe_front_or_add_direct_failed",e);}
-  finish.run();dispatchRootHandoff(context,candidate,trace);
+  finish.run();dispatchRootHandoff(context,candidate,sourceRotation,trace);
  }
  static void launchContainer(Context context,SwipeCandidate.Match candidate,long released,android.os.ResultReceiver ready,
    boolean deferPortrait,int sourceRotation,PortraitHandoffDeadline portraitWait,boolean liveRecents,HandoffDiagnostics trace,boolean launcher175) throws Exception {
@@ -478,6 +600,7 @@ final class SwipeReleaseHandoff {
   create.putExtra("windowdeck_workbench_v1",true);
   create.putExtra("windowdeck_create_source_task",candidate.task);
   create.putExtra("windowdeck_create_source_user",candidate.user);
+  create.putExtra("windowdeck_source_rotation",sourceRotation);
   if(ready!=null)create.putExtra("windowdeck_handoff_ready",ready);
   if(launcher175)create.putExtra(WorkbenchBackdrop.ENTRANCE,true);
   trace.put(create);
@@ -487,9 +610,10 @@ final class SwipeReleaseHandoff {
   context.startActivity(create,TaskFrontBinder.handoffOptions(context));
   Log.i(TAG,"swipe_create_direct task="+candidate.task+" ms="+(SystemClock.uptimeMillis()-released));
  }
- private static void dispatchRootHandoff(Context context,SwipeCandidate.Match candidate,HandoffDiagnostics trace){
+ private static void dispatchRootHandoff(Context context,SwipeCandidate.Match candidate,int sourceRotation,HandoffDiagnostics trace){
   trace.record(HandoffDiagnostics.Event.FALLBACK,"root_dispatch");
   Bundle message=new Bundle();message.putInt("taskId",candidate.task);message.putInt("userId",candidate.user);message.putInt("containerTaskId",candidate.container);
+  message.putInt("sourceRotation",sourceRotation);
   trace.put(message);
   try{if(context.getContentResolver().call(Uri.parse(BuildIdentity.STATE_URI),"add_task",null,message)!=null)return;}
   catch(Throwable e){Log.w(TAG,"swipe_provider_fallback",e);}

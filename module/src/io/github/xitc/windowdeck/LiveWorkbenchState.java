@@ -14,6 +14,25 @@ final class LiveWorkbenchState {
  static final String QUERY=(BuildIdentity.APPLICATION_ID+".QUERY_LIVE_WORKBENCH");
  private static boolean registered;
  private static volatile Bundle latest;
+ private static final DockSwipe dockSwipe=new DockSwipe();
+ private static Context launcher;
+ static void dockInput(android.view.MotionEvent event,java.util.concurrent.Callable<int[]> display) throws Exception {
+  if(launcher==null)return;
+  if(!dockSwipe.tracking()&&(event.getActionMasked()!=0||latest==null||!latest.getBoolean("dock")))return;
+  dockSwipe.observe(launcher,event,display.call(),latest);
+ }
+ static boolean holdDockMove(android.view.MotionEvent event,Object consumer,CornerGestureContract contract) throws Exception {
+  return dockSwipe.holdMove(event,latest,consumer,contract);
+ }
+ static android.view.MotionEvent dockHomeEvent(android.view.MotionEvent event,Object consumer){
+  return dockSwipe.homeEvent(event,consumer);
+ }
+ static boolean dockRelease(android.view.MotionEvent event){
+  return dockSwipe.released(event);
+ }
+ static boolean finishDockSwipe(int task){
+  return dockSwipe.finish(launcher,task,latest);
+ }
  static void installLauncher(){
   XposedHelpers.findAndHookMethod(android.app.Application.class,"attach",Context.class,new XC_MethodHook(){
    protected void afterHookedMethod(MethodHookParam p){register((Context)p.args[0]);}
@@ -46,16 +65,24 @@ final class LiveWorkbenchState {
   return new SwipeMembership(state.getInt("containerTaskId",-1),state.getInt("userId",-1),state.getStringArray("packages"),state.getIntArray("users"),state.getIntArray("tasks"));
  }
  static void register(Context context){
-  if(context!=null)try{CornerEntrySettings.register(context);}catch(Exception e){Log.w("WindowDeck","corner_entry_observer_failed",e);}
+  if(context!=null)try{CornerEntrySettings.register(context,CornerSwipeHook::settingChanged);}catch(Exception e){Log.w("WindowDeck","corner_entry_observer_failed",e);}
   if(context!=null)CandidateProbe.warm(context);
   if(registered)return;
   Context app=context.getApplicationContext();if(app==null)app=context;
+  launcher=app;
   Handler main=new Handler(Looper.getMainLooper());
   app.registerReceiver(new BroadcastReceiver(){public void onReceive(Context c,Intent intent){
    String[] packages=c.getPackageManager().getPackagesForUid(getSentFromUid());
    if(packages!=null)for(String pkg:packages)if("com.oplus.pscanvas".equals(pkg)){accept(intent.getExtras());return;}
    Log.w("WindowDeck","live_state_sender_denied uid="+getSentFromUid());
   }},new IntentFilter(UPDATE),null,main,Context.RECEIVER_EXPORTED);
+  app.registerReceiver(new BroadcastReceiver(){
+   @Override public void onReceive(Context c,Intent intent){
+    if(!BuildIdentity.APPLICATION_ID.equals(getSentFromPackage())||!isOrderedBroadcast())return;
+    try{setResult(1,TaskIngress.foreground(),null);}
+    catch(Exception e){Log.w("WindowDeck","launcher_tile_foreground_unavailable",e);}
+   }
+  },new IntentFilter(WorkbenchTile.QUERY_FOREGROUND),null,main,Context.RECEIVER_EXPORTED);
   registered=true;
   BroadcastOptions options=BroadcastOptions.makeBasic();options.setShareIdentityEnabled(true);
   app.sendOrderedBroadcast(new Intent(QUERY).setPackage("com.oplus.pscanvas").addFlags(Intent.FLAG_RECEIVER_FOREGROUND),null,options.toBundle(),new BroadcastReceiver(){
@@ -91,6 +118,11 @@ final class LiveWorkbenchState {
   return retry.consumedTask(state.getInt("containerTaskId",-1),state.getLong("instanceToken"),state.getInt("count",0),
     state.getIntArray("tasks"),state.getIntArray("users"),state.getLongArray(PickerLaunchPolicy.PICKER_SESSIONS),
     state.getStringArray(PickerLaunchPolicy.PICKER_COMPONENTS));
+ }
+ static Bundle replacementSession(){
+  Bundle state=latest;
+  return state!=null&&state.getBoolean("hanging")&&state.getBoolean("replacing")
+    &&state.getBoolean(PickerLaunchPolicy.EMBED_BEFORE_LAUNCH)?state:null;
  }
  static Bundle launch(String pkg,int user){
   Bundle state=latest;if(state==null||!PickerLaunchPolicy.newAppForInstance(state.getBoolean("hanging"),state.getInt("userId",-1),user,
