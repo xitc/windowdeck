@@ -1,9 +1,6 @@
 name: Release
 
 on:
-  schedule:
-    - cron: '17 4 * * *'
-      timezone: Asia/Shanghai
   workflow_dispatch:
     inputs:
       channel:

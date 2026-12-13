@@ -93,9 +93,9 @@ sh tools/build_module.sh
 
 发布签名构建需要维护者提供 `build/windowdeck-test.keystore`。脚本在编译前核对签名证书，并在生成 APK 后再次验签。签名密钥由维护者保管，预编译安装包可从 GitHub Releases 获取。
 
-GitHub Actions 每天北京时间 **04:17** 检查 `main`，发布有变化的每日测试版；推送本身不触发发布。GitHub 定时调度可能延迟，并不保证在 04:17 准时完成。工作流必须在默认分支 `main` 上才会按时触发；公开仓库连续 60 天没有活动时，GitHub 可能停用定时工作流，需要重新启用。
+GitHub Actions 仅在维护者手动运行 Release 工作流时构建。每日定时构建已关闭，推送代码也不会触发构建。
 
-- 对比上次成功发布的源码、构建配置和更新记录；内容不变或仅修改 README 时，在安装 SDK 前跳过。检查及构建失败时不推进成功发布基线，下次继续重试。
+- 对比上次成功发布的源码、构建配置和更新记录；内容不变或仅修改 README 时，在安装 SDK 前跳过。检查及构建失败时不推进成功发布基线，可再次手动运行。
 - 每日版的 APK 版本例如 `0.4.8-nightly.20261006.abcdef123456`，包含北京时间日期与源码提交；标为 Pre-release，标题为「WindowDeck 2026-10-06 · 每日测试版」，不设为稳定版 Latest。
 - Release 标签采用 LSPosed 要求的 `versionCode-versionName`，例如 `83-0.4.8-beta.28`；历史 `v` 前缀标签保留。
 - `versionCode` 按已有发布与草稿的最大值递增。版本号只改 Actions 工作区中的 manifest，不向仓库提交版本变更；每日版和手动命名的版本共享递增规则，手动 Beta 也能覆盖已安装的每日版。
@@ -103,11 +103,11 @@ GitHub Actions 每天北京时间 **04:17** 检查 `main`，发布有变化的�
 - Release 附带 APK、`SHA256SUMS` 和 `BUILD_INFO.json`。先上传到草稿，附件齐全后才公开；失败留下的草稿可重试，已有公开版本不覆盖。
 - 说明按上次发布以来的提交归类，附适配、安装、已知限制、自动验证状态、源码与构建链接。建议提交使用 `feat: 新增功能`、`fix: 修复问题`、`perf:`、`refactor:`、`ci:`、`build:` 或 `test:`，其余归入「其他变更」。自动分类依赖提交说明，不会自动推断功能效果或真机通过状态。
 
-需要立即检查发布时，在 Actions → Release → Run workflow 选择 `main`，保留默认 `channel=nightly`。需要发布手动命名的 Beta/正式版时，先修改 manifest 的 `versionName`，在 `CHANGELOG.md` 写好 `## v<versionName>`，再选择 `channel=version`；版本名采用 manifest，`versionCode` 自动保持递增。已有同名公开 Release 时在编译前跳过。
+需要构建预发布版时，在 Actions → Release → Run workflow 选择 `main`，保留默认 `channel=nightly`。需要发布手动命名的 Beta/正式版时，先修改 manifest 的 `versionName`，在 `CHANGELOG.md` 写好 `## v<versionName>`，再选择 `channel=version`；版本名采用 manifest，`versionCode` 自动保持递增。已有同名公开 Release 时在编译前跳过。
 
 LSPosed 模块仓库中的 `Sync releases` 工作流每 30 分钟拉取本仓库已公开的新版 Release，将相同 APK、`SHA256SUMS`、`BUILD_INFO.json` 和发布说明同步到 `Xposed-Modules-Repo/io.github.xitc.windowdeck`。使用模块仓库自身的 `GITHUB_TOKEN`，不需要个人 Token。它只同步 `versionCode-versionName` 格式的发布；旧包名的历史 `v` 标签不迁移。同步失败后下一轮补发，草稿可重试，已有公开版本不覆盖。可在模块仓库 Actions 手动运行，指定 `tag` 重试某个版本；留空检查全部缺失版本。定时调度可能延迟。
 
-`.github/RELEASE_CONTEXT.md` 维护 Release 的共同适配要求、安装步骤与已知限制；适配基线变化时应同步更新。每日自动构建进行发布规划、APK 编译及验签；回归测试由维护者在本地运行，真机验收需另行记录。
+`.github/RELEASE_CONTEXT.md` 维护 Release 的共同适配要求、安装步骤与已知限制；适配基线变化时应同步更新。手动触发的工作流负责发布规划、APK 编译及验签；回归测试由维护者在本地运行，真机验收需另行记录。
 
 ## 实现边界
 
